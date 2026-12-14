@@ -15,6 +15,9 @@ import hashlib
 import http.client
 import ipaddress
 import mimetypes
+
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/avif", ".avif")
 import math
 import urllib.error
 import urllib.parse
@@ -2034,7 +2037,30 @@ class MuseEngine:
     """
 
     # ---------------- 文本 / 代码对话 ----------------
+    _IMG_FILTER_JS = (
+        "function __m2aIsNoiseImg(el,src){"
+        "if(!src)return true;"
+        "if(/^data:image\\/svg\\+xml/i.test(src)||/\\.svg(?:$|[?#])/i.test(src))return true;"
+        "if(el.closest&&el.closest('nav,aside,[role=\"navigation\"],form,[class*=\"chat-user-bubble\"]'))return true;"
+        "var cls=(el.className&&typeof el.className==='string')?el.className:'';"
+        "var alt=(el.getAttribute&&el.getAttribute('alt')||'').trim();"
+        "var meta=(src+' '+cls+' '+alt).toLowerCase();"
+        "if(/(?:^|[^a-z])(avatar|emoji|favicon|sprite|spinner|loader)(?:[^a-z]|$)|s2\\/favicons|\\/favicons?\\//i.test(meta))return true;"
+        "var nw=el.naturalWidth||0,nh=el.naturalHeight||0;"
+        "var r=el.getBoundingClientRect?el.getBoundingClientRect():{width:0,height:0};"
+        "var rw=r.width||el.width||0,rh=r.height||el.height||0;"
+        "if(nw>0&&nh>0){if(Math.max(nw,nh)<80||Math.min(nw,nh)<48)return true;}"
+        "else if(rw>0&&rh>0){if(Math.max(rw,rh)<80||Math.min(rw,rh)<48)return true;}"
+        "else{return true;}"
+        "return false;"
+        "}"
+        "function __m2aCleanAlt(el){"
+        "var alt=(el.getAttribute&&el.getAttribute('alt')||'').replace(/[\\[\\]\\r\\n]+/g,' ').replace(/\\s+/g,' ').trim();"
+        "return alt||'image';"
+        "}"
+    )
     _DOM_TO_MD_HELPER = (
+        _IMG_FILTER_JS +
         "function __m2aMd(root){"
         "function walk(n,inPre){"
         "if(!n)return '';"
@@ -2043,6 +2069,14 @@ class MuseEngine:
         "var tag=(n.tagName||'').toLowerCase();"
         "if(tag==='button'||tag==='svg'||tag==='style'||tag==='script'||tag==='noscript')return '';"
         "if((n.getAttribute&&n.getAttribute('role')==='button')||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return '';"
+        "if(tag==='img'){"
+        "var src=(n.currentSrc||n.getAttribute('src')||n.src||'').trim();"
+        "if(!src||__m2aIsNoiseImg(n,src))return '';"
+        "if(/^https?:\\/\\//i.test(src)&&!/^https?:\\/\\/([^\\/]*\\.)?(muse\\.ai|meta\\.ai|fbcdn\\.net)(\\/|$)/i.test(src)){"
+        "return '\\n!['+__m2aCleanAlt(n)+']('+src+')\\n';"
+        "}"
+        "return '';"
+        "}"
         "if(tag==='br')return '\\n';"
         "if(tag==='pre'){"
         "var code=n.innerText||'';"
@@ -2071,6 +2105,38 @@ class MuseEngine:
         ".replace(/\\n{3,}/g,'\\n\\n')"
         ".trim();"
         "}"
+    )
+    _CHAT_IMAGES_JS = (
+        "(function(baseBubbleCount){"
+        + _IMG_FILTER_JS +
+        "var out=[];var seen=new Set();var pending=false;"
+        "function pushImg(el,attTid){"
+        "if(!el)return;"
+        "var src=(el.currentSrc||el.getAttribute('src')||el.src||'').trim();"
+        "if(!el.complete||(!el.naturalWidth&&!el.naturalHeight)){pending=true;}"
+        "if(!src||seen.has(src)||__m2aIsNoiseImg(el,src))return;"
+        "seen.add(src);"
+        "out.push({src:src,alt:__m2aCleanAlt(el),w:el.naturalWidth||0,h:el.naturalHeight||0,att_tid:attTid||''});"
+        "}"
+        "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
+        "var bs=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var startIdx=(baseBubbleCount>0&&baseBubbleCount<bs.length)?baseBubbleCount:Math.max(0,bs.length-1);"
+        "for(var i=startIdx;i<bs.length;i++){"
+        "bs[i].querySelectorAll('img').forEach(function(img){"
+        "var box=img.closest('[data-testid^=\"hatch-chat-attachment-presentation-\"]');"
+        "pushImg(img,box?(box.getAttribute('data-testid')||''):'');"
+        "});"
+        "}"
+        "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(box){"
+        "if(box.closest('form,[class*=\"chat-user-bubble\"],[class*=\"group/msg\"]'))return;"
+        "var tid=box.getAttribute('data-testid')||'';"
+        "var imgs=box.querySelectorAll('img');"
+        "if(!imgs.length){pending=true;}"
+        "imgs.forEach(function(img){pushImg(img,tid);});"
+        "});"
+        "return JSON.stringify({items:out,pending:pending});"
+        "})(%d)"
     )
     _AGENT_TEXT_JS = (
         "(function(){"
@@ -2191,8 +2257,201 @@ class MuseEngine:
             return cur[len(sent):], cur
         return "", sent
 
+    def _media_url(self, name: str) -> str:
+        base = (getattr(self.cfg, "public_base", "") or "").strip().rstrip("/")
+        return f"{base}/v1/media/{name}" if base else f"/v1/media/{name}"
+
+    def _collect_chat_images_state(self, base_bubble_count: int = 0,
+                                   exclude_srcs: set[str] | None = None) -> tuple[list[dict], bool]:
+        """Collect content <img> elements and pending-load state from the current agent reply."""
+        if not getattr(self, "page", None):
+            return [], False
+        try:
+            raw = self.page.js(self._CHAT_IMAGES_JS % int(base_bubble_count))
+            parsed = json.loads(raw) if raw else {}
+        except Exception:  # noqa: BLE001
+            return [], False
+        if isinstance(parsed, list):
+            items, pending = parsed, False
+        elif isinstance(parsed, dict):
+            items = parsed.get("items") or []
+            pending = bool(parsed.get("pending"))
+        else:
+            return [], False
+        skip = exclude_srcs or set()
+        out = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = (item.get("src") or "").strip()
+            if not src or src in skip or src in seen:
+                continue
+            seen.add(src)
+            out.append(item)
+        return out, pending
+
+    def _collect_chat_images(self, base_bubble_count: int = 0,
+                             exclude_srcs: set[str] | None = None) -> list[dict]:
+        """Collect content <img> elements from the current agent reply and chat attachments."""
+        items, _ = self._collect_chat_images_state(base_bubble_count, exclude_srcs=exclude_srcs)
+        return items
+
+    def _save_chat_image_bytes(self, data: bytes, mime: str, src: str) -> str | None:
+        if not data or len(data) < 256:
+            return None
+        media_dir = getattr(self.cfg, "media_dir", None)
+        if not media_dir:
+            return None
+        clean_mime = (mime or "").split(";", 1)[0].strip().lower()
+        clean_mime = _MIME_ALIASES.get(clean_mime, clean_mime)
+        if not clean_mime or clean_mime in _GENERIC_MIMES or not clean_mime.startswith("image/"):
+            clean_mime = _sniff_mime(data) or ""
+        if not clean_mime.startswith("image/") or clean_mime == "image/svg+xml":
+            return None
+        ext = self._pick_ext(clean_mime, src, "image")
+        os.makedirs(media_dir, exist_ok=True)
+        name = f"{uuid.uuid4().hex}{ext}"
+        dst = os.path.join(media_dir, name)
+        with open(dst, "wb") as f:
+            f.write(data)
+        return self._media_url(name)
+
+    @staticmethod
+    def _is_direct_public_image(url: str) -> bool:
+        """Quick check whether an external HTTP(S) image URL is directly downloadable without cookies."""
+        if not url.lower().startswith(("http://", "https://")):
+            return False
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if any(host == d or host.endswith("." + d) for d in ("muse.ai", "meta.ai", "fbcdn.net")):
+            return False
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if getattr(resp, "status", 200) not in (200, 206):
+                    return False
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype.startswith("image/") and ctype != "image/svg+xml":
+                    return True
+                sample = resp.read(1024)
+                sniffed = _sniff_mime(sample) or ""
+                return sniffed.startswith("image/") and sniffed != "image/svg+xml"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _materialize_chat_image(self, item: dict) -> str | None:
+        """Return a publicly downloadable image URL (hosting blob:/data:/cookie-gated images in media_dir)."""
+        src = (item.get("src") or "").strip()
+        if not src:
+            return None
+
+        # 1. data: URL -> decode directly in Python
+        if src.startswith("data:"):
+            head, sep, payload = src.partition(",")
+            if not sep:
+                return None
+            mime = head[5:].split(";", 1)[0]
+            try:
+                data = (base64.b64decode(payload.strip())
+                        if ";base64" in head.lower()
+                        else urllib.parse.unquote_to_bytes(payload))
+            except Exception:  # noqa: BLE001
+                return None
+            return self._save_chat_image_bytes(data, mime, src)
+
+        # 2. External public HTTP(S) image that is directly reachable without browser cookies
+        if src.lower().startswith(("http://", "https://")) and self._is_direct_public_image(src):
+            return src
+
+        # 3. blob:, internal Meta Muse URL, or hotlink/cookie-protected URL -> fetch via browser CDP
+        target_src = src
+        opened_viewer = False
+        try:
+            if item.get("att_tid") and max(int(item.get("w") or 0), int(item.get("h") or 0)) < 1000:
+                full = self._full_image_src({"src": src, "w": item.get("w", 0), "h": item.get("h", 0)}, timeout=10.0)
+                if full and full.get("src"):
+                    target_src = full["src"]
+                    opened_viewer = True
+            try:
+                data, mime, url = self.extract_bytes(target_src, expect="image", retries=2)
+                saved = self._save_chat_image_bytes(data, mime, url or target_src)
+                if saved:
+                    return saved
+            except Exception as exc:  # noqa: BLE001
+                log.warning("聊天图片浏览器提取失败 (%s): %s", target_src[:80], exc)
+                if target_src != src:
+                    try:
+                        data, mime, url = self.extract_bytes(src, expect="image", retries=1)
+                        saved = self._save_chat_image_bytes(data, mime, url or src)
+                        if saved:
+                            return saved
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            if opened_viewer:
+                self._close_viewer()
+
+        # 4. Last-resort direct fetch with Referer for HTTP(S) URLs blocked by browser CORS
+        if src.lower().startswith(("http://", "https://")):
+            try:
+                req = urllib.request.Request(
+                    src,
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://muse.ai/"},
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = resp.read(20 * 1024 * 1024)
+                    ctype = resp.headers.get("Content-Type") or ""
+                saved = self._save_chat_image_bytes(data, ctype, src)
+                if saved:
+                    return saved
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    def _emit_chat_images(self, base_bubble_count: int, base_img_srcs: set[str],
+                          emitted_text: str):
+        items, pending = self._collect_chat_images_state(base_bubble_count, exclude_srcs=base_img_srcs)
+        if not items and getattr(self, "page", None):
+            # Attachment widgets or late-loading images may mount right after text streaming finishes.
+            wait_until = time.time() + (6.0 if pending else 1.2)
+            while time.time() < wait_until:
+                time.sleep(0.3)
+                items, pending = self._collect_chat_images_state(base_bubble_count, exclude_srcs=base_img_srcs)
+                if items and not pending:
+                    break
+                if pending:
+                    wait_until = max(wait_until, min(time.time() + 4.0, wait_until + 0.5))
+        elif pending and getattr(self, "page", None):
+            wait_until = time.time() + 5.0
+            while pending and time.time() < wait_until:
+                time.sleep(0.3)
+                items, pending = self._collect_chat_images_state(base_bubble_count, exclude_srcs=base_img_srcs)
+        if not items:
+            return
+        log.info("【对话图片】捕获到 %d 张候选图片", len(items))
+        emitted_urls: set[str] = set()
+        has_output = bool(emitted_text.strip())
+        for item in items[:8]:
+            src = (item.get("src") or "").strip()
+            if not src or src in emitted_text:
+                continue
+            final_url = self._materialize_chat_image(item)
+            if not final_url or final_url in emitted_text or final_url in emitted_urls:
+                continue
+            emitted_urls.add(final_url)
+            alt = (item.get("alt") or "image").replace("[", " ").replace("]", " ").strip() or "image"
+            prefix = "\n\n" if has_output else ""
+            has_output = True
+            yield f"{prefix}![{alt}]({final_url})"
+
     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
         base_agent, base_text, _ = self._poll_chat()
+        base_img_srcs = {
+            item["src"] for item in self._collect_chat_images(0) if item.get("src")
+        }
         self._send(prompt)
 
         t_sent = time.time()
@@ -2208,7 +2467,14 @@ class MuseEngine:
                 return
             time.sleep(0.06)
             cnt, cur, has_stop = self._poll_chat()
+            if has_stop:
+                # Image generation / web search may keep Stop active longer than 40s before text appears
+                first_token_deadline = min(deadline, max(first_token_deadline, time.time() + 15.0))
             if not cur or (cnt <= base_agent and cur == base_text):
+                if not has_stop and time.time() - t_sent > 2.0:
+                    if self._collect_chat_images(base_agent, exclude_srcs=base_img_srcs):
+                        got_first = True
+                        break
                 if time.time() - t_sent > 14.0:
                     try:
                         tail = self.page.js("document.body.innerText.slice(-500)") or ""
@@ -2227,6 +2493,9 @@ class MuseEngine:
                 break
 
         if not got_first:
+            if self._collect_chat_images(base_agent, exclude_srcs=base_img_srcs):
+                yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
+                return
             raise MuseGenerationError("等待助手首字响应超时")
 
         # 2. 持续捕获增量文本
@@ -2236,6 +2505,11 @@ class MuseEngine:
             time.sleep(0.06)
             cnt, cur, has_stop = self._poll_chat()
             if not cur:
+                if not has_stop:
+                    stable += 1
+                    if stable >= 10:
+                        yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
+                        return
                 continue
 
             if cur != last or cnt > last_cnt:
@@ -2248,9 +2522,11 @@ class MuseEngine:
                 stable += 1
                 # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
                 if not has_stop and stable >= 10:
+                    yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
                     return
                 # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
                 if has_stop and stable >= 1500:
+                    yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
                     return
 
         raise MuseGenerationError("等待助手回复超时")
