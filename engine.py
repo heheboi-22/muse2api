@@ -2034,13 +2034,52 @@ class MuseEngine:
     """
 
     # ---------------- 文本 / 代码对话 ----------------
+    _DOM_TO_MD_HELPER = (
+        "function __m2aMd(root){"
+        "function walk(n,inPre){"
+        "if(!n)return '';"
+        "if(n.nodeType===3){return inPre?(n.nodeValue||''):(n.nodeValue||'').replace(/[\\t\\r\\n]+/g,' ');}"
+        "if(n.nodeType!==1)return '';"
+        "var tag=(n.tagName||'').toLowerCase();"
+        "if(tag==='button'||tag==='svg'||tag==='style'||tag==='script'||tag==='noscript')return '';"
+        "if((n.getAttribute&&n.getAttribute('role')==='button')||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return '';"
+        "if(tag==='br')return '\\n';"
+        "if(tag==='pre'){"
+        "var code=n.innerText||'';"
+        "return '\\n```\\n'+code.replace(/^\\n+|\\n+$/g,'')+'\\n```\\n';"
+        "}"
+        "var out='';"
+        "for(var c=n.firstChild;c;c=c.nextSibling)out+=walk(c,inPre);"
+        "if(tag==='code'){var t=out.trim();return t?('`'+t+'`'):'';}"
+        "if(tag==='strong'||tag==='b'){var t=out.trim();return t?('**'+t+'**'):'';}"
+        "if(tag==='em'||tag==='i'){var t=out.trim();return t?('*'+t+'*'):'';}"
+        "if(tag==='a'){"
+        "var href=(n.getAttribute&&n.getAttribute('href'))||'';"
+        "var t=out.trim();"
+        "if(/^https?:\\/\\//i.test(href)){return (t&&t!==href)?('['+t+']('+href+')'):href;}"
+        "return out;"
+        "}"
+        "if(/^h[1-6]$/.test(tag)){var t=out.trim();return t?('\\n\\n**'+t+'**\\n'):'';}"
+        "if(tag==='li'){var t=out.trim();return t?('\\n- '+t):'';}"
+        "if(tag==='p'||tag==='blockquote'||tag==='ul'||tag==='ol'||tag==='tr'){return '\\n'+out.trim()+'\\n';}"
+        "if(tag==='div'){return '\\n'+out+'\\n';}"
+        "return out;"
+        "}"
+        "return walk(root,false)"
+        ".replace(/[ \\t]+\\n/g,'\\n')"
+        ".replace(/\\n[ \\t]+/g,'\\n')"
+        ".replace(/\\n{3,}/g,'\\n\\n')"
+        ".trim();"
+        "}"
+    )
     _AGENT_TEXT_JS = (
         "(function(){"
+        + _DOM_TO_MD_HELPER +
         "var bs=[].slice.call(document.querySelectorAll("
         "'div[class*=\"hatch-chat-groupable-bubble\"]'));"
         "for(var i=bs.length-1;i>=0;i--){"
         "var cs=bs[i].className||'';"
-        "if(/hatch-agent-bubble-bg/.test(cs))return bs[i].innerText||'';}"
+        "if(/hatch-agent-bubble-bg/.test(cs))return __m2aMd(bs[i])||'';}"
         "return '';})()"
     )
     _USER_COUNT_JS = (
@@ -2061,6 +2100,7 @@ class MuseEngine:
     )
     _POLL_CHAT_JS = (
         "(function(){"
+        + _DOM_TO_MD_HELPER +
         "var els=[...document.querySelectorAll('*')].filter(function(e){"
         "var s=getComputedStyle(e);"
         "return (s.overflowY==='auto'||s.overflowY==='scroll')&&e.scrollHeight>e.clientHeight+100;});"
@@ -2069,8 +2109,8 @@ class MuseEngine:
         "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
         "var bs=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
         ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
-        "var nonEmpty=bs.filter(function(b){return ((b.innerText||'').trim().length)>0;});"
-        "var txt=nonEmpty.length?(nonEmpty[nonEmpty.length-1].innerText||'').trim():'';"
+        "var nonEmpty=bs.map(function(b){return __m2aMd(b);}).filter(function(t){return t.length>0;});"
+        "var txt=nonEmpty.length?nonEmpty[nonEmpty.length-1]:'';"
         "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
         "||document.querySelector('button[aria-label*=\"Stop\" i]')"
         "||document.querySelector('button[aria-label*=\"停止\"]'));"
@@ -2125,6 +2165,32 @@ class MuseEngine:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
+    @staticmethod
+    def _compute_stream_delta(sent: str, cur: str, new_bubble: bool) -> tuple[str, str]:
+        """Compute incremental delta without re-emitting the entire bubble on mid-stream DOM shifts."""
+        if not cur:
+            return "", sent
+        if new_bubble:
+            return ("\n\n" + cur) if sent else cur, cur
+        if not sent:
+            return cur, cur
+        if cur.startswith(sent):
+            return cur[len(sent):], cur
+        # Same bubble re-rendered (e.g. markdown closing tags or inline formatting):
+        # anchor on the tail of `sent` so we only emit genuinely new suffix text.
+        tail_src = sent.rstrip()
+        search_from = max(0, len(tail_src) - 160)
+        for anchor_len in (32, 20, 12):
+            if len(tail_src) >= anchor_len:
+                anchor = tail_src[-anchor_len:]
+                pos = cur.find(anchor, search_from)
+                if pos != -1:
+                    delta = cur[pos + len(anchor):]
+                    return delta, cur
+        if len(cur) > len(sent):
+            return cur[len(sent):], cur
+        return "", sent
+
     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
         base_agent, base_text, _ = self._poll_chat()
         self._send(prompt)
@@ -2133,6 +2199,7 @@ class MuseEngine:
         deadline = t_sent + timeout
         first_token_deadline = min(deadline, t_sent + 40.0)
         sent, last, stable = "", None, 0
+        last_cnt = base_agent
         got_first = False
 
         # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
@@ -2151,11 +2218,11 @@ class MuseEngine:
                         raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
                 continue
 
-            delta = cur[len(sent):] if cur.startswith(sent) else cur
+            delta, sent = self._compute_stream_delta(sent, cur, new_bubble=False)
             if delta:
-                sent = cur
                 yield delta
                 last = cur
+                last_cnt = cnt
                 got_first = True
                 break
 
@@ -2171,12 +2238,12 @@ class MuseEngine:
             if not cur:
                 continue
 
-            if cur != last:
-                delta = cur[len(sent):] if cur.startswith(sent) else cur
+            if cur != last or cnt > last_cnt:
+                new_bubble = cnt > last_cnt
+                delta, sent = self._compute_stream_delta(sent, cur, new_bubble=new_bubble)
                 if delta:
-                    sent = cur
                     yield delta
-                last, stable = cur, 0
+                last, last_cnt, stable = cur, cnt, 0
             else:
                 stable += 1
                 # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
