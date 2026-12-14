@@ -1045,11 +1045,70 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
-    def reset_thread(self, for_chat: bool = False):
-        """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
+    def reset_thread(self, for_chat: bool = False, thread_id: str | None = None):
+        """关闭残留弹窗并确保处于干净会话（或指定 thread_id 会话）且 WebSocket 已就绪。
         对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
         if not self.page:
             return
+        target_tid = (thread_id or "").strip()
+        if target_tid and target_tid != "new":
+            target_path = f"/thread/{target_tid}"
+            try:
+                cur_path = str(self.page.js("window.location.pathname || ''") or "")
+                has_stuck = bool(self.page.js("""(function(){
+                    var d = document.querySelector('[role="dialog"]');
+                    if (d) {
+                        var c = d.querySelector('button[aria-label*="close" i], button[aria-label*="关闭"], [data-testid*="close" i]');
+                        if (c) c.click();
+                    }
+                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
+                        || document.querySelector('button[aria-label*="Stop" i]')
+                        || document.querySelector('button[aria-label*="停止"]'));
+                    var bodyTxt = document.body ? (document.body.innerText || '') : '';
+                    return hasStop || bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
+                })()"""))
+                if cur_path != target_path or has_stuck:
+                    self.page.send("Page.navigate", {"url": f"https://muse.ai{target_path}"})
+                    t_end = time.time() + 12.0
+                    found_textarea = False
+                    while time.time() < t_end:
+                        time.sleep(0.1)
+                        ready = self.page.js("""(function(){
+                            return document.readyState === 'complete' && !!document.querySelector('textarea');
+                        })()""")
+                        if ready:
+                            found_textarea = True
+                            break
+                    if not found_textarea:
+                        # Fallback to a fresh thread if the requested thread_id failed to load
+                        self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                        t_end2 = time.time() + 10.0
+                        while time.time() < t_end2:
+                            time.sleep(0.08)
+                            if self.page.js("document.readyState === 'complete' && !!document.querySelector('textarea')"):
+                                break
+                    else:
+                        # Wait briefly for existing thread history bubbles to hydrate so base_agent/base_img_srcs are accurate
+                        t_hist = time.time() + 4.0
+                        last_len = -1
+                        stable_hist = 0
+                        while time.time() < t_hist:
+                            time.sleep(0.15)
+                            try:
+                                cur_len = int(self.page.js("document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]').length") or 0)
+                            except Exception:
+                                cur_len = 0
+                            if cur_len > 0 and cur_len == last_len:
+                                stable_hist += 1
+                                if stable_hist >= 3:
+                                    break
+                            else:
+                                last_len = cur_len
+                                stable_hist = 0
+                self._wait_ws_ready(self.page, timeout=12.0)
+                return
+            except Exception:
+                pass
         try:
             needs_nav = self.page.js("""(function(forChat){
                 var d = document.querySelector('[role="dialog"]');
@@ -2212,9 +2271,24 @@ class MuseEngine:
             pass
         return 0, "", False
 
+    def _current_thread_id(self) -> str | None:
+        if not getattr(self, "page", None):
+            return None
+        try:
+            path = str(self.page.js("window.location.pathname || ''") or "")
+        except Exception:
+            return None
+        m = re.search(r"/thread/([^/?#]+)", path)
+        if m:
+            tid = m.group(1).strip()
+            if tid and tid != "new":
+                return tid
+        return None
+
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    thread_id: str | None = None, thread_sink=None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -2222,12 +2296,19 @@ class MuseEngine:
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=True)
+        self.reset_thread(for_chat=True, thread_id=thread_id)
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
         try:
             yield from self._chat_stream_turn(prompt, timeout, stop_event)
         finally:
+            if thread_sink:
+                tid = self._current_thread_id()
+                if tid:
+                    try:
+                        thread_sink(tid)
+                    except Exception:
+                        pass
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 

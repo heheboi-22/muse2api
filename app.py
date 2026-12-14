@@ -459,7 +459,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
+                     reference_images: list[str] | None = None,
+                     thread_id: str | None = None, thread_sink=None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -515,7 +516,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
                         account_id=cur_id, stop_event=stop_event,
-                        reference_images=reference_images
+                        reference_images=reference_images,
+                        thread_id=thread_id, thread_sink=thread_sink
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -631,6 +633,7 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = None
     timeout: int | None = None
     prompt: str | None = None       # 兼容把 prompt 直接放顶层的客户端
+    thread_id: str | None = None    # 可选：指定续聊的 muse.ai thread_id（无状态传递）
     # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
     tools: list | None = None
     tool_choice: object | None = None
@@ -1985,7 +1988,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 stream_gen = _tee(safe_chat_stream(
                     cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
+                    reference_images=images, thread_id=req.thread_id))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2047,10 +2050,17 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
+    active_thread: list[str] = []
+
+    def _on_thread(tid: str):
+        if tid:
+            active_thread[:] = [tid]
+
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+            reference_images=images, thread_id=req.thread_id,
+            thread_sink=_on_thread))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2059,24 +2069,32 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    active_tid = active_thread[0] if active_thread else (req.thread_id or None)
     usage = _chat_usage(prompt, text)
     if response is not None:
-        response.headers.update(_usage_headers())
+        extra_hdrs = {"X-Muse-Thread-Id": active_tid} if active_tid else None
+        response.headers.update(_usage_headers(extra_hdrs))
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
-            return {"id": cid, "object": "chat.completion", "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "finish_reason": "tool_calls",
-                                 "message": {"role": "assistant",
-                                             "content": rest or None,
-                                             "tool_calls": calls}}],
-                    "usage": usage}
-    return {"id": cid, "object": "chat.completion", "created": created,
-            "model": model,
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": text}}],
-            "usage": usage}
+            res = {"id": cid, "object": "chat.completion", "created": created,
+                   "model": model,
+                   "choices": [{"index": 0, "finish_reason": "tool_calls",
+                                "message": {"role": "assistant",
+                                            "content": rest or None,
+                                            "tool_calls": calls}}],
+                   "usage": usage}
+            if active_tid:
+                res["thread_id"] = active_tid
+            return res
+    res = {"id": cid, "object": "chat.completion", "created": created,
+           "model": model,
+           "choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": text}}],
+           "usage": usage}
+    if active_tid:
+        res["thread_id"] = active_tid
+    return res
 
 
 def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
