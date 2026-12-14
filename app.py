@@ -457,10 +457,86 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
     return store.get_account(acc_id)
 
 
+_THREAD_ACCOUNTS_LOCK = threading.Lock()
+_THREAD_ACCOUNTS: dict[str, str] = {}
+_THREAD_ACCOUNTS_MAX = 2000
+
+
+def _remember_thread_account(thread_id: str | None, account_id: str | None):
+    tid = (thread_id or "").strip()
+    aid = (account_id or "").strip()
+    if not tid or tid == "new" or not aid:
+        return
+    with _THREAD_ACCOUNTS_LOCK:
+        _THREAD_ACCOUNTS.pop(tid, None)
+        _THREAD_ACCOUNTS[tid] = aid
+        while len(_THREAD_ACCOUNTS) > _THREAD_ACCOUNTS_MAX:
+            oldest = next(iter(_THREAD_ACCOUNTS))
+            _THREAD_ACCOUNTS.pop(oldest, None)
+
+
+def _get_thread_account(thread_id: str | None) -> str | None:
+    tid = (thread_id or "").strip()
+    if not tid or tid == "new":
+        return None
+    with _THREAD_ACCOUNTS_LOCK:
+        return _THREAD_ACCOUNTS.get(tid)
+
+
+def safe_rename_thread(cookies: dict, thread_id: str, title: str,
+                       expires: dict | None, timeout: int,
+                       account_id: str | None) -> dict:
+    """Acquire generation slot + account lease, then call engine.rename_thread."""
+    leased_id = None
+    slot_acquired = False
+    cur_cookies = cookies
+    cur_exp = expires
+    try:
+        slot_acquired = GEN_LOCK.acquire(timeout=timeout)
+        if not slot_acquired:
+            raise MuseGenerationError("等待重命名并发槽位超时")
+        if account_id:
+            ACCOUNT_POOL.acquire(account_id=account_id, timeout=timeout)
+            leased_id = account_id
+            _bind_account_proxy(store.get_account(account_id) or {})
+            refreshed = _renew_and_persist(account_id, wake_vm=True, force=False)
+            if refreshed:
+                cur_cookies = refreshed["cookies"]
+                cur_exp = refreshed.get("cookies_exp")
+        engine.start()
+        res = engine.rename_thread(
+            cur_cookies, thread_id, title,
+            expires=cur_exp, timeout=timeout, account_id=account_id
+        )
+        if account_id:
+            store.mark(account_id, True, "")
+            _sync_cookies(account_id)
+        return res
+    except MuseAuthError:
+        if account_id:
+            store.mark(account_id, False, "rename auth error")
+        engine.close_current_page()
+        raise
+    finally:
+        try:
+            if leased_id:
+                ACCOUNT_POOL.release(leased_id)
+            engine.close_current_page()
+        except Exception as exc:
+            log.warning("重命名清理失败: %s", type(exc).__name__)
+        finally:
+            try:
+                _clear_account_proxy()
+            finally:
+                if slot_acquired:
+                    GEN_LOCK.release()
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      reference_images: list[str] | None = None,
-                     thread_id: str | None = None, thread_sink=None):
+                     thread_id: str | None = None, thread_sink=None,
+                     account_sink=None, thread_title: str | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -512,12 +588,18 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             cur_exp = refreshed.get("cookies_exp")
                     if stop_event.is_set():
                         return
+                    if account_sink and cur_id:
+                        try:
+                            account_sink(cur_id)
+                        except Exception:
+                            pass
                     engine.start()
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
                         account_id=cur_id, stop_event=stop_event,
                         reference_images=reference_images,
-                        thread_id=thread_id, thread_sink=thread_sink
+                        thread_id=thread_id, thread_sink=thread_sink,
+                        thread_title=thread_title
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -634,11 +716,19 @@ class ChatRequest(BaseModel):
     timeout: int | None = None
     prompt: str | None = None       # 兼容把 prompt 直接放顶层的客户端
     thread_id: str | None = None    # 可选：指定续聊的 muse.ai thread_id（无状态传递）
+    account_id: str | None = None   # 可选：指定账号 ID（多账号场景续聊固定账号）
+    thread_title: str | None = None # 可选：对话完成后通过 session.rename 设置会话标题
     # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
     tools: list | None = None
     tool_choice: object | None = None
     response_format: object | None = None
     stream_options: object | None = None
+
+
+class ThreadRenameRequest(BaseModel):
+    title: str
+    account_id: str | None = None
+    timeout: int | None = None
 
 
 class ResponsesRequest(BaseModel):
@@ -1954,7 +2044,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
+    preferred_acc_id = (req.account_id or "").strip() or _get_thread_account(req.thread_id)
+    acc = store.pick_account(preferred_id=preferred_acc_id, rotate=not bool(preferred_acc_id))
     if not acc:
         raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
 
@@ -1986,9 +2077,20 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                         raw_out.append(piece)
                         yield piece
 
+                stream_acc = [acc_id]
+
+                def _on_stream_acc(aid: str):
+                    if aid:
+                        stream_acc[0] = aid
+
+                def _on_stream_thread(tid: str):
+                    _remember_thread_account(tid, stream_acc[0])
+
                 stream_gen = _tee(safe_chat_stream(
                     cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images, thread_id=req.thread_id))
+                    reference_images=images, thread_id=req.thread_id,
+                    thread_sink=_on_stream_thread, account_sink=_on_stream_acc,
+                    thread_title=req.thread_title))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2051,16 +2153,22 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     active_thread: list[str] = []
+    active_account: list[str] = [acc_id]
 
     def _on_thread(tid: str):
         if tid:
             active_thread[:] = [tid]
 
+    def _on_account(aid: str):
+        if aid:
+            active_account[:] = [aid]
+
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
             reference_images=images, thread_id=req.thread_id,
-            thread_sink=_on_thread))
+            thread_sink=_on_thread, account_sink=_on_account,
+            thread_title=req.thread_title))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2070,10 +2178,16 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         raise HTTPException(502, str(exc))
 
     active_tid = active_thread[0] if active_thread else (req.thread_id or None)
+    used_acc_id = active_account[0] if active_account else acc_id
+    _remember_thread_account(active_tid, used_acc_id)
     usage = _chat_usage(prompt, text)
     if response is not None:
-        extra_hdrs = {"X-Muse-Thread-Id": active_tid} if active_tid else None
-        response.headers.update(_usage_headers(extra_hdrs))
+        extra_hdrs = {}
+        if active_tid:
+            extra_hdrs["X-Muse-Thread-Id"] = active_tid
+        if used_acc_id:
+            extra_hdrs["X-Muse-Account-Id"] = used_acc_id
+        response.headers.update(_usage_headers(extra_hdrs or None))
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
@@ -2086,6 +2200,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                    "usage": usage}
             if active_tid:
                 res["thread_id"] = active_tid
+            if used_acc_id:
+                res["account_id"] = used_acc_id
             return res
     res = {"id": cid, "object": "chat.completion", "created": created,
            "model": model,
@@ -2094,6 +2210,42 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
            "usage": usage}
     if active_tid:
         res["thread_id"] = active_tid
+    if used_acc_id:
+        res["account_id"] = used_acc_id
+    return res
+
+
+@app.post("/v1/threads/{thread_id}/rename")
+async def rename_thread_endpoint(thread_id: str, req: ThreadRenameRequest, _=Depends(auth)):
+    """通过 HatchRpc (session.rename) 直接重命名指定 muse.ai thread。"""
+    tid = (thread_id or "").strip()
+    title = (req.title or "").strip()
+    if not tid or tid == "new":
+        raise HTTPException(400, "thread_id 不能为空")
+    if not title:
+        raise HTTPException(400, "title 不能为空")
+
+    preferred_acc_id = (req.account_id or "").strip() or _get_thread_account(tid)
+    acc = store.pick_account(preferred_id=preferred_acc_id, rotate=not bool(preferred_acc_id))
+    if not acc:
+        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+
+    timeout = int(req.timeout or 30)
+    acc_id = acc["id"]
+    try:
+        res = await asyncio.to_thread(
+            safe_rename_thread,
+            acc["cookies"], tid, title, acc.get("cookies_exp"), timeout, acc_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+
+    _remember_thread_account(tid, acc_id)
+    res["account_id"] = acc_id
     return res
 
 

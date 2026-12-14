@@ -2288,7 +2288,8 @@ class MuseEngine:
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
                     stop_event=None, reference_images: list[str] | None = None,
-                    thread_id: str | None = None, thread_sink=None):
+                    thread_id: str | None = None, thread_sink=None,
+                    thread_title: str | None = None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -2302,15 +2303,110 @@ class MuseEngine:
         try:
             yield from self._chat_stream_turn(prompt, timeout, stop_event)
         finally:
-            if thread_sink:
-                tid = self._current_thread_id()
-                if tid:
-                    try:
-                        thread_sink(tid)
-                    except Exception:
-                        pass
+            tid = self._current_thread_id()
+            if thread_sink and tid:
+                try:
+                    thread_sink(tid)
+                except Exception:
+                    pass
+            desired_title = (thread_title or "").strip()
+            if desired_title and tid and (not stop_event or not stop_event.is_set()):
+                try:
+                    self._rename_thread_on_current_page(tid, desired_title, timeout=15.0)
+                except Exception as exc:
+                    log.warning("对话结束后自动重命名会话 %s 失败: %s", tid, exc)
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def _rename_thread_on_current_page(self, thread_id: str, title: str,
+                                       timeout: float = 20.0) -> dict:
+        """在当前已就绪的 muse.ai 页面内通过 HatchRpc 调用 session.rename。"""
+        tid = (thread_id or "").strip()
+        new_title = (title or "").strip()
+        if not tid or tid == "new":
+            raise ValueError("thread_id 不能为空")
+        if not new_title:
+            raise ValueError("title 不能为空")
+
+        js = f"""(async function(){{
+            var tid = {json.dumps(tid)};
+            var newTitle = {json.dumps(new_title)};
+            function findRpc(root) {{
+                if (!root) return null;
+                var fk = Object.keys(root).find(function(k){{
+                    return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactContainer$') === 0;
+                }});
+                var start = fk ? root[fk] : null;
+                if (!start) return null;
+                var stack = [start];
+                var seen = new Set();
+                while (stack.length) {{
+                    var f = stack.pop();
+                    if (!f || seen.has(f)) continue;
+                    seen.add(f);
+                    var mp = f.memoizedProps;
+                    if (mp && mp.value && typeof mp.value === 'object'
+                        && typeof mp.value.sendRequest === 'function'
+                        && 'gatewayUrl' in mp.value) {{
+                        return mp.value;
+                    }}
+                    if (f.child) stack.push(f.child);
+                    if (f.sibling) stack.push(f.sibling);
+                }}
+                return null;
+            }}
+            var rpc = findRpc(document.body) || findRpc(document.documentElement) || findRpc(document.getElementById('__next'));
+            if (!rpc) {{
+                var els = document.querySelectorAll('body > div, [data-hatch-shell-hydration-state], main');
+                for (var i = 0; i < els.length && !rpc; i++) rpc = findRpc(els[i]);
+            }}
+            if (!rpc) {{
+                return JSON.stringify({{ok: false, error: 'HatchRpc context not found in page'}});
+            }}
+            try {{
+                if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {{
+                    await rpc.ensureLiveConnection();
+                }}
+                var res = await rpc.sendRequest('session.rename', {{session_id: tid, title: newTitle}});
+                if (!res || res.updated !== true) {{
+                    return JSON.stringify({{ok: false, error: 'session.rename did not confirm updated=true', raw: res || null}});
+                }}
+                return JSON.stringify({{ok: true, thread_id: tid, title: res.title || newTitle, updated: true}});
+            }} catch (e) {{
+                return JSON.stringify({{ok: false, error: (e && e.message) ? String(e.message) : String(e)}});
+            }}
+        }})()"""
+
+        raw = self.page.js(js, await_promise=True, timeout=float(timeout))
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {"ok": False, "error": f"invalid rpc response: {raw!r}"}
+        if not data.get("ok"):
+            raise MuseGenerationError(data.get("error") or "重命名会话失败")
+        return {
+            "ok": True,
+            "thread_id": tid,
+            "title": data.get("title") or new_title,
+            "updated": bool(data.get("updated", True)),
+        }
+
+    def rename_thread(self, cookies: dict, thread_id: str, title: str,
+                      expires: dict | None = None, timeout: int = 30,
+                      account_id: str | None = None) -> dict:
+        """通过 muse.ai 页面内已建立的 HatchRpc Noise WebSocket 直接调用 session.rename。"""
+        tid = (thread_id or "").strip()
+        new_title = (title or "").strip()
+        if not tid or tid == "new":
+            raise ValueError("thread_id 不能为空")
+        if not new_title:
+            raise ValueError("title 不能为空")
+
+        timeout = max(10, int(timeout or 30))
+        self.ensure_page(cookies, expires, account_id=account_id)
+        if not self._wait_ws_ready(self.page, timeout=min(15.0, float(timeout))):
+            raise MuseGenerationError("muse.ai WebSocket 未就绪，无法重命名会话")
+        return self._rename_thread_on_current_page(tid, new_title, timeout=float(timeout))
 
     @staticmethod
     def _compute_stream_delta(sent: str, cur: str, new_bubble: bool) -> tuple[str, str]:
