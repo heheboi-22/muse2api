@@ -532,11 +532,115 @@ def safe_rename_thread(cookies: dict, thread_id: str, title: str,
                     GEN_LOCK.release()
 
 
+def safe_list_approvals(cookies: dict, expires: dict | None, timeout: int,
+                        account_id: str | None) -> list[dict]:
+    """Acquire generation slot + account lease, then call engine.list_approvals."""
+    leased_id = None
+    slot_acquired = False
+    cur_cookies = cookies
+    cur_exp = expires
+    try:
+        slot_acquired = GEN_LOCK.acquire(timeout=timeout)
+        if not slot_acquired:
+            raise MuseGenerationError("等待审批列表并发槽位超时")
+        if account_id:
+            ACCOUNT_POOL.acquire(account_id=account_id, timeout=timeout)
+            leased_id = account_id
+            _bind_account_proxy(store.get_account(account_id) or {})
+            refreshed = _renew_and_persist(account_id, wake_vm=True, force=False)
+            if refreshed:
+                cur_cookies = refreshed["cookies"]
+                cur_exp = refreshed.get("cookies_exp")
+        engine.start()
+        res = engine.list_approvals(
+            cur_cookies, expires=cur_exp, timeout=timeout, account_id=account_id
+        )
+        if account_id:
+            store.mark(account_id, True, "")
+            _sync_cookies(account_id)
+        return res
+    except MuseAuthError:
+        if account_id:
+            store.mark(account_id, False, "approvals auth error")
+        engine.close_current_page()
+        raise
+    finally:
+        try:
+            if leased_id:
+                ACCOUNT_POOL.release(leased_id)
+            engine.close_current_page()
+        except Exception as exc:
+            log.warning("审批列表清理失败: %s", type(exc).__name__)
+        finally:
+            try:
+                _clear_account_proxy()
+            finally:
+                if slot_acquired:
+                    GEN_LOCK.release()
+
+
+def safe_decide_approvals(cookies: dict, approval_id: str | None, decision: str,
+                          expected_message_revision: int | None, decide_all: bool,
+                          expires: dict | None, timeout: int,
+                          account_id: str | None) -> dict:
+    """Acquire generation slot + account lease, then call engine.decide_approvals."""
+    leased_id = None
+    slot_acquired = False
+    cur_cookies = cookies
+    cur_exp = expires
+    try:
+        slot_acquired = GEN_LOCK.acquire(timeout=timeout)
+        if not slot_acquired:
+            raise MuseGenerationError("等待审批操作并发槽位超时")
+        if account_id:
+            ACCOUNT_POOL.acquire(account_id=account_id, timeout=timeout)
+            leased_id = account_id
+            _bind_account_proxy(store.get_account(account_id) or {})
+            refreshed = _renew_and_persist(account_id, wake_vm=True, force=False)
+            if refreshed:
+                cur_cookies = refreshed["cookies"]
+                cur_exp = refreshed.get("cookies_exp")
+        engine.start()
+        res = engine.decide_approvals(
+            cur_cookies,
+            approval_id=approval_id,
+            decision=decision,
+            expected_message_revision=expected_message_revision,
+            decide_all=decide_all,
+            expires=cur_exp,
+            timeout=timeout,
+            account_id=account_id,
+        )
+        if account_id:
+            store.mark(account_id, True, "")
+            _sync_cookies(account_id)
+        return res
+    except MuseAuthError:
+        if account_id:
+            store.mark(account_id, False, "approvals decide auth error")
+        engine.close_current_page()
+        raise
+    finally:
+        try:
+            if leased_id:
+                ACCOUNT_POOL.release(leased_id)
+            engine.close_current_page()
+        except Exception as exc:
+            log.warning("审批操作清理失败: %s", type(exc).__name__)
+        finally:
+            try:
+                _clear_account_proxy()
+            finally:
+                if slot_acquired:
+                    GEN_LOCK.release()
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      reference_images: list[str] | None = None,
                      thread_id: str | None = None, thread_sink=None,
-                     account_sink=None, thread_title: str | None = None):
+                     account_sink=None, thread_title: str | None = None,
+                     approval_sink=None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -599,7 +703,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         account_id=cur_id, stop_event=stop_event,
                         reference_images=reference_images,
                         thread_id=thread_id, thread_sink=thread_sink,
-                        thread_title=thread_title
+                        thread_title=thread_title,
+                        approval_sink=approval_sink
                     ):
                         yielded = True
                         q.put(("data", chunk))
@@ -727,6 +832,15 @@ class ChatRequest(BaseModel):
 
 class ThreadRenameRequest(BaseModel):
     title: str
+    account_id: str | None = None
+    timeout: int | None = None
+
+
+class ApprovalDecideRequest(BaseModel):
+    approval_id: str | None = None
+    decision: str = "allow_once"
+    expected_message_revision: int | None = None
+    all: bool = False
     account_id: str | None = None
     timeout: int | None = None
 
@@ -2154,6 +2268,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     active_thread: list[str] = []
     active_account: list[str] = [acc_id]
+    pending_approvals: list[dict] = []
 
     def _on_thread(tid: str):
         if tid:
@@ -2163,12 +2278,16 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         if aid:
             active_account[:] = [aid]
 
+    def _on_approvals(items: list[dict]):
+        if items:
+            pending_approvals[:] = list(items)
+
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
             reference_images=images, thread_id=req.thread_id,
             thread_sink=_on_thread, account_sink=_on_account,
-            thread_title=req.thread_title))
+            thread_title=req.thread_title, approval_sink=_on_approvals))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2176,6 +2295,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+
+    if pending_approvals and not text.strip():
+        text = "Menunggu approval user di Muse."
 
     active_tid = active_thread[0] if active_thread else (req.thread_id or None)
     used_acc_id = active_account[0] if active_account else acc_id
@@ -2187,6 +2309,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
             extra_hdrs["X-Muse-Thread-Id"] = active_tid
         if used_acc_id:
             extra_hdrs["X-Muse-Account-Id"] = used_acc_id
+        if pending_approvals:
+            extra_hdrs["X-Muse-Pending-Approvals"] = str(len(pending_approvals))
         response.headers.update(_usage_headers(extra_hdrs or None))
     if tool_note:
         calls, rest = parse_tool_calls(text)
@@ -2202,6 +2326,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                 res["thread_id"] = active_tid
             if used_acc_id:
                 res["account_id"] = used_acc_id
+            if pending_approvals:
+                res["pending_approvals"] = pending_approvals
+                res["pending_approval"] = pending_approvals[0]
             return res
     res = {"id": cid, "object": "chat.completion", "created": created,
            "model": model,
@@ -2212,6 +2339,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         res["thread_id"] = active_tid
     if used_acc_id:
         res["account_id"] = used_acc_id
+    if pending_approvals:
+        res["pending_approvals"] = pending_approvals
+        res["pending_approval"] = pending_approvals[0]
     return res
 
 
@@ -2245,6 +2375,65 @@ async def rename_thread_endpoint(thread_id: str, req: ThreadRenameRequest, _=Dep
         raise HTTPException(502, str(exc))
 
     _remember_thread_account(tid, acc_id)
+    res["account_id"] = acc_id
+    return res
+
+
+@app.get("/v1/approvals")
+async def list_approvals_endpoint(account_id: str | None = None, timeout: int = 30, _=Depends(auth)):
+    """通过 HatchRpc (egress.approvals) 获取当前所有待审批任务。"""
+    preferred_acc_id = (account_id or "").strip() or None
+    acc = store.pick_account(preferred_id=preferred_acc_id, rotate=not bool(preferred_acc_id))
+    if not acc:
+        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+
+    acc_id = acc["id"]
+    try:
+        items = await asyncio.to_thread(
+            safe_list_approvals,
+            acc["cookies"], acc.get("cookies_exp"), int(timeout or 30), acc_id
+        )
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+
+    return {
+        "ok": True,
+        "account_id": acc_id,
+        "count": len(items),
+        "pending": items,
+    }
+
+
+@app.post("/v1/approvals/decide")
+async def decide_approvals_endpoint(req: ApprovalDecideRequest, _=Depends(auth)):
+    """通过 HatchRpc (egress.approval.decide) 批准或拒绝单项/全部待审批任务。"""
+    preferred_acc_id = (req.account_id or "").strip() or None
+    acc = store.pick_account(preferred_id=preferred_acc_id, rotate=not bool(preferred_acc_id))
+    if not acc:
+        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+
+    acc_id = acc["id"]
+    try:
+        res = await asyncio.to_thread(
+            safe_decide_approvals,
+            acc["cookies"],
+            req.approval_id,
+            req.decision,
+            req.expected_message_revision,
+            bool(req.all),
+            acc.get("cookies_exp"),
+            int(req.timeout or 30),
+            acc_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+
     res["account_id"] = acc_id
     return res
 

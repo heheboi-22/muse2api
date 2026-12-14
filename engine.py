@@ -2289,7 +2289,7 @@ class MuseEngine:
                     timeout: int | None = None, account_id: str | None = None,
                     stop_event=None, reference_images: list[str] | None = None,
                     thread_id: str | None = None, thread_sink=None,
-                    thread_title: str | None = None):
+                    thread_title: str | None = None, approval_sink=None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -2301,7 +2301,7 @@ class MuseEngine:
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
         try:
-            yield from self._chat_stream_turn(prompt, timeout, stop_event)
+            yield from self._chat_stream_turn(prompt, timeout, stop_event, approval_sink=approval_sink)
         finally:
             tid = self._current_thread_id()
             if thread_sink and tid:
@@ -2318,6 +2318,238 @@ class MuseEngine:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
+    _FIND_HATCH_RPC_JS = """
+            function findRpc(root) {
+                if (!root) return null;
+                var fk = Object.keys(root).find(function(k){
+                    return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactContainer$') === 0;
+                });
+                var start = fk ? root[fk] : null;
+                if (!start) return null;
+                var stack = [start];
+                var seen = new Set();
+                while (stack.length) {
+                    var f = stack.pop();
+                    if (!f || seen.has(f)) continue;
+                    seen.add(f);
+                    var mp = f.memoizedProps;
+                    if (mp && mp.value && typeof mp.value === 'object'
+                        && typeof mp.value.sendRequest === 'function'
+                        && 'gatewayUrl' in mp.value) {
+                        return mp.value;
+                    }
+                    if (f.child) stack.push(f.child);
+                    if (f.sibling) stack.push(f.sibling);
+                }
+                return null;
+            }
+            var rpc = findRpc(document.body) || findRpc(document.documentElement) || findRpc(document.getElementById('__next'));
+            if (!rpc) {
+                var els = document.querySelectorAll('body > div, [data-hatch-shell-hydration-state], main');
+                for (var i = 0; i < els.length && !rpc; i++) rpc = findRpc(els[i]);
+            }
+    """
+
+    _VALID_APPROVAL_DECISIONS = (
+        "allow_once",
+        "allow_session",
+        "allow_always",
+        "deny",
+        "deny_always",
+    )
+
+    @staticmethod
+    def _normalize_approval(item: dict) -> dict:
+        trace = item.get("runtime_request_trace")
+        if not isinstance(trace, dict):
+            trace = {}
+        return {
+            "approval_id": item.get("approval_id") or "",
+            "display_name": item.get("display_name") or item.get("connector_name") or "Muse Action",
+            "action_label": item.get("action_label") or "",
+            "approval_phrase": item.get("approval_phrase") or "",
+            "rich_explanation": item.get("rich_explanation") or "",
+            "payload_preview": item.get("payload_preview") or "",
+            "reason": item.get("reason") or "",
+            "decision_options": list(item.get("decision_options") or ["allow_once", "deny"]),
+            "message_revision": item.get("message_revision"),
+            "thread_id": trace.get("thread_id") or item.get("thread_id"),
+            "requested_at_ms": item.get("requested_at_ms"),
+            "request_expires_at_ms": item.get("request_expires_at_ms"),
+            "requester_source": item.get("requester_source") or "",
+        }
+
+    def _list_pending_approvals_on_current_page(self, timeout: float = 10.0) -> list[dict]:
+        """在当前已就绪的 muse.ai 页面内通过 HatchRpc 调用 egress.approvals。"""
+        js = f"""(async function(){{
+            {self._FIND_HATCH_RPC_JS}
+            if (!rpc) {{
+                return JSON.stringify({{ok: false, error: 'HatchRpc context not found in page'}});
+            }}
+            try {{
+                if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {{
+                    await rpc.ensureLiveConnection();
+                }}
+                var res = await rpc.sendRequest('egress.approvals', {{}});
+                var pending = (res && Array.isArray(res.pending)) ? res.pending : [];
+                return JSON.stringify({{ok: true, emitted_at_ms: (res && res.emitted_at_ms) || null, pending: pending}});
+            }} catch (e) {{
+                return JSON.stringify({{ok: false, error: (e && e.message) ? String(e.message) : String(e)}});
+            }}
+        }})()"""
+
+        raw = self.page.js(js, await_promise=True, timeout=float(timeout))
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {"ok": False, "error": f"invalid rpc response: {raw!r}"}
+        if not data.get("ok"):
+            raise MuseGenerationError(data.get("error") or "获取待审批列表失败")
+        pending = data.get("pending") or []
+        return [self._normalize_approval(x) for x in pending if isinstance(x, dict)]
+
+    def _decide_approval_on_current_page(self, approval_id: str, decision: str = "allow_once",
+                                         expected_message_revision: int | None = None,
+                                         timeout: float = 15.0) -> dict:
+        """在当前已就绪的 muse.ai 页面内通过 HatchRpc 调用 egress.approval.decide。"""
+        aid = (approval_id or "").strip()
+        dec = (decision or "allow_once").strip()
+        if not aid:
+            raise ValueError("approval_id 不能为空")
+        if dec not in self._VALID_APPROVAL_DECISIONS:
+            raise ValueError(f"不支持的 decision: {dec}")
+
+        payload = {"approval_id": aid, "decision": dec}
+        if expected_message_revision is not None:
+            payload["expected_message_revision"] = int(expected_message_revision)
+
+        js = f"""(async function(){{
+            var payload = {json.dumps(payload)};
+            {self._FIND_HATCH_RPC_JS}
+            if (!rpc) {{
+                return JSON.stringify({{ok: false, error: 'HatchRpc context not found in page'}});
+            }}
+            try {{
+                if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {{
+                    await rpc.ensureLiveConnection();
+                }}
+                var res = await rpc.sendRequest('egress.approval.decide', payload);
+                if (!res || typeof res.approval !== 'object' || res.approval === null) {{
+                    return JSON.stringify({{ok: false, error: 'egress.approval.decide returned empty approval', raw: res || null}});
+                }}
+                return JSON.stringify({{ok: true, approval: res.approval}});
+            }} catch (e) {{
+                return JSON.stringify({{ok: false, error: (e && e.message) ? String(e.message) : String(e)}});
+            }}
+        }})()"""
+
+        raw = self.page.js(js, await_promise=True, timeout=float(timeout))
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {"ok": False, "error": f"invalid rpc response: {raw!r}"}
+        if not data.get("ok"):
+            raise MuseGenerationError(data.get("error") or f"审批操作失败 ({aid})")
+        approval = data.get("approval")
+        return {
+            "ok": True,
+            "approval_id": aid,
+            "decision": dec,
+            "approval": self._normalize_approval(approval) if isinstance(approval, dict) else approval,
+        }
+
+    def list_approvals(self, cookies: dict, expires: dict | None = None,
+                       timeout: int = 30, account_id: str | None = None) -> list[dict]:
+        """获取当前账号所有待审批（egress.approvals）任务。"""
+        timeout = max(10, int(timeout or 30))
+        self.ensure_page(cookies, expires, account_id=account_id)
+        if not self._wait_ws_ready(self.page, timeout=min(15.0, float(timeout))):
+            raise MuseGenerationError("muse.ai WebSocket 未就绪，无法获取待审批列表")
+        return self._list_pending_approvals_on_current_page(timeout=float(timeout))
+
+    def decide_approvals(self, cookies: dict, approval_id: str | None = None,
+                         decision: str = "allow_once",
+                         expected_message_revision: int | None = None,
+                         decide_all: bool = False, expires: dict | None = None,
+                         timeout: int = 30, account_id: str | None = None) -> dict:
+        """通过 HatchRpc 批量或单项执行审批决定（allow_once / allow_session / deny 等）。"""
+        dec = (decision or "allow_once").strip()
+        if dec not in self._VALID_APPROVAL_DECISIONS:
+            raise ValueError(f"不支持的 decision: {dec}")
+        aid = (approval_id or "").strip()
+        if not decide_all and not aid:
+            raise ValueError("必须提供 approval_id 或设置 all=true")
+
+        timeout = max(10, int(timeout or 30))
+        self.ensure_page(cookies, expires, account_id=account_id)
+        if not self._wait_ws_ready(self.page, timeout=min(15.0, float(timeout))):
+            raise MuseGenerationError("muse.ai WebSocket 未就绪，无法执行审批操作")
+
+        if decide_all:
+            pending = self._list_pending_approvals_on_current_page(timeout=min(15.0, float(timeout)))
+            decided = []
+            errors = []
+            for item in pending:
+                item_id = item.get("approval_id") or ""
+                if not item_id:
+                    continue
+                try:
+                    r = self._decide_approval_on_current_page(
+                        item_id,
+                        decision=dec,
+                        expected_message_revision=item.get("message_revision"),
+                        timeout=min(15.0, float(timeout)),
+                    )
+                    decided.append({
+                        "approval_id": item_id,
+                        "display_name": item.get("display_name") or "",
+                        "rich_explanation": item.get("rich_explanation") or "",
+                        "decision": dec,
+                    })
+                except Exception as exc:
+                    errors.append({
+                        "approval_id": item_id,
+                        "display_name": item.get("display_name") or "",
+                        "error": str(exc),
+                    })
+            return {
+                "ok": len(errors) == 0,
+                "decision": dec,
+                "count": len(decided),
+                "decided": decided,
+                "errors": errors,
+            }
+
+        rev = expected_message_revision
+        matched_item = None
+        if rev is None:
+            try:
+                for item in self._list_pending_approvals_on_current_page(timeout=min(10.0, float(timeout))):
+                    if item.get("approval_id") == aid:
+                        matched_item = item
+                        rev = item.get("message_revision")
+                        break
+            except Exception:
+                pass
+        res = self._decide_approval_on_current_page(
+            aid, decision=dec, expected_message_revision=rev, timeout=float(timeout)
+        )
+        return {
+            "ok": True,
+            "decision": dec,
+            "count": 1,
+            "decided": [{
+                "approval_id": aid,
+                "display_name": (matched_item or {}).get("display_name")
+                                or (res.get("approval") or {}).get("display_name") or "",
+                "rich_explanation": (matched_item or {}).get("rich_explanation")
+                                    or (res.get("approval") or {}).get("rich_explanation") or "",
+                "decision": dec,
+            }],
+            "errors": [],
+            "approval": res.get("approval"),
+        }
+
     def _rename_thread_on_current_page(self, thread_id: str, title: str,
                                        timeout: float = 20.0) -> dict:
         """在当前已就绪的 muse.ai 页面内通过 HatchRpc 调用 session.rename。"""
@@ -2331,35 +2563,7 @@ class MuseEngine:
         js = f"""(async function(){{
             var tid = {json.dumps(tid)};
             var newTitle = {json.dumps(new_title)};
-            function findRpc(root) {{
-                if (!root) return null;
-                var fk = Object.keys(root).find(function(k){{
-                    return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactContainer$') === 0;
-                }});
-                var start = fk ? root[fk] : null;
-                if (!start) return null;
-                var stack = [start];
-                var seen = new Set();
-                while (stack.length) {{
-                    var f = stack.pop();
-                    if (!f || seen.has(f)) continue;
-                    seen.add(f);
-                    var mp = f.memoizedProps;
-                    if (mp && mp.value && typeof mp.value === 'object'
-                        && typeof mp.value.sendRequest === 'function'
-                        && 'gatewayUrl' in mp.value) {{
-                        return mp.value;
-                    }}
-                    if (f.child) stack.push(f.child);
-                    if (f.sibling) stack.push(f.sibling);
-                }}
-                return null;
-            }}
-            var rpc = findRpc(document.body) || findRpc(document.documentElement) || findRpc(document.getElementById('__next'));
-            if (!rpc) {{
-                var els = document.querySelectorAll('body > div, [data-hatch-shell-hydration-state], main');
-                for (var i = 0; i < els.length && !rpc; i++) rpc = findRpc(els[i]);
-            }}
+            {self._FIND_HATCH_RPC_JS}
             if (!rpc) {{
                 return JSON.stringify({{ok: false, error: 'HatchRpc context not found in page'}});
             }}
@@ -2624,19 +2828,57 @@ class MuseEngine:
             has_output = True
             yield f"{prefix}![{alt}]({final_url})"
 
-    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
+    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event, approval_sink=None):
         base_agent, base_text, _ = self._poll_chat()
         base_img_srcs = {
             item["src"] for item in self._collect_chat_images(0) if item.get("src")
         }
+        base_approval_ids: set[str] = set()
+        if approval_sink is not None:
+            try:
+                base_approval_ids = {
+                    a["approval_id"]
+                    for a in self._list_pending_approvals_on_current_page(timeout=5.0)
+                    if a.get("approval_id")
+                }
+            except Exception:
+                base_approval_ids = set()
+
         self._send(prompt)
 
         t_sent = time.time()
+        t_sent_ms = int(t_sent * 1000)
         deadline = t_sent + timeout
         first_token_deadline = min(deadline, t_sent + 40.0)
         sent, last, stable = "", None, 0
         last_cnt = base_agent
         got_first = False
+        last_approval_poll = t_sent
+
+        def _check_new_approvals() -> list[dict]:
+            if approval_sink is None:
+                return []
+            try:
+                pending = self._list_pending_approvals_on_current_page(timeout=5.0)
+            except Exception:
+                return []
+            if not pending:
+                return []
+            cur_tid = self._current_thread_id()
+            triggered = False
+            for item in pending:
+                aid = item.get("approval_id") or ""
+                if aid and aid not in base_approval_ids:
+                    triggered = True
+                    break
+                if cur_tid and item.get("thread_id") == cur_tid:
+                    triggered = True
+                    break
+                req_ms = item.get("requested_at_ms") or 0
+                if isinstance(req_ms, (int, float)) and req_ms >= t_sent_ms - 5000:
+                    triggered = True
+                    break
+            return pending if triggered else []
 
         # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
         while time.time() < first_token_deadline:
@@ -2648,11 +2890,22 @@ class MuseEngine:
                 # Image generation / web search may keep Stop active longer than 40s before text appears
                 first_token_deadline = min(deadline, max(first_token_deadline, time.time() + 15.0))
             if not cur or (cnt <= base_agent and cur == base_text):
-                if not has_stop and time.time() - t_sent > 2.0:
+                now = time.time()
+                if approval_sink is not None and (now - t_sent) >= 2.0 and (now - last_approval_poll) >= 2.5:
+                    last_approval_poll = now
+                    pending = _check_new_approvals()
+                    if pending:
+                        log.info("检测到待审批任务 (%d 项)，提前结束等待并返回审批列表", len(pending))
+                        try:
+                            approval_sink(pending)
+                        except Exception:
+                            pass
+                        return
+                if not has_stop and now - t_sent > 2.0:
                     if self._collect_chat_images(base_agent, exclude_srcs=base_img_srcs):
                         got_first = True
                         break
-                if time.time() - t_sent > 14.0:
+                if now - t_sent > 14.0:
                     try:
                         tail = self.page.js("document.body.innerText.slice(-500)") or ""
                     except Exception:
@@ -2670,6 +2923,14 @@ class MuseEngine:
                 break
 
         if not got_first:
+            pending = _check_new_approvals()
+            if pending:
+                log.info("首字超时前检测到待审批任务 (%d 项)，返回审批列表", len(pending))
+                try:
+                    approval_sink(pending)
+                except Exception:
+                    pass
+                return
             if self._collect_chat_images(base_agent, exclude_srcs=base_img_srcs):
                 yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
                 return
@@ -2699,8 +2960,28 @@ class MuseEngine:
                 stable += 1
                 # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
                 if not has_stop and stable >= 10:
+                    pending = _check_new_approvals()
+                    if pending:
+                        try:
+                            approval_sink(pending)
+                        except Exception:
+                            pass
                     yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
                     return
+                # 如果输出停滞超过 ~4 秒且仍在运行，检查是否触发了外部操作审批弹窗
+                if has_stop and approval_sink is not None and stable >= 65:
+                    now = time.time()
+                    if (now - last_approval_poll) >= 2.5:
+                        last_approval_poll = now
+                        pending = _check_new_approvals()
+                        if pending:
+                            log.info("流式输出期间检测到待审批任务 (%d 项)，提前返回审批列表", len(pending))
+                            try:
+                                approval_sink(pending)
+                            except Exception:
+                                pass
+                            yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
+                            return
                 # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
                 if has_stop and stable >= 1500:
                     yield from self._emit_chat_images(base_agent, base_img_srcs, emitted_text=sent)
