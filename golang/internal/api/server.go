@@ -26,15 +26,17 @@ import (
 	"muse2api/internal/engine"
 	"muse2api/internal/store"
 	"muse2api/internal/timing"
+	"muse2api/internal/webhook"
 )
 
 // Server wraps the HTTP router, Runner, and admin/daemon state.
 type Server struct {
-	Cfg     *config.Config
-	Store   *store.Store
-	Engine  *engine.MuseEngine
-	Runner  *Runner
-	BaseDir string
+	Cfg      *config.Config
+	Store    *store.Store
+	Engine   *engine.MuseEngine
+	Runner   *Runner
+	Webhooks *webhook.Manager
+	BaseDir  string
 
 	Router chi.Router
 
@@ -116,6 +118,7 @@ func NewServer(cfg *config.Config, st *store.Store, eng *engine.MuseEngine, qp *
 		Store:             st,
 		Engine:            eng,
 		Runner:            NewRunner(cfg, st, eng, qp),
+		Webhooks:          webhook.NewManager(st, eng, webhook.NewDispatcher()),
 		BaseDir:           baseDir,
 		proxyReceipts:     make(map[string]proxyTestReceipt),
 		repoSlug:          repoSlug,
@@ -200,6 +203,9 @@ func (s *Server) buildRouter() chi.Router {
 		pr.Patch("/admin/accounts/{aid}", s.handlePatchAccount)
 		pr.Delete("/admin/accounts/{aid}", s.handleDeleteAccount)
 		pr.Post("/admin/accounts/{aid}/proxy/test", s.handleTestAccountProxy)
+		pr.Post("/admin/accounts/{aid}/webhook", s.handleSaveAccountWebhook)
+		pr.Post("/admin/accounts/{aid}/webhook/test", s.handleTestAccountWebhook)
+		pr.Get("/admin/webhooks/status", s.handleWebhooksStatus)
 		pr.Post("/admin/accounts/{aid}/test", s.handleTestAccount)
 		pr.Post("/admin/accounts/{aid}/relogin", s.handleTestAccount)
 		pr.Post("/admin/accounts/{aid}/cookies", s.handleUpdateAccountCookies)

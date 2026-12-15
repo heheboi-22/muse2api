@@ -68,6 +68,9 @@ func main() {
 	}
 
 	daemonCancel()
+	if srv.Webhooks != nil {
+		srv.Webhooks.Close()
+	}
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()

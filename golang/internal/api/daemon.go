@@ -375,6 +375,10 @@ func (s *Server) Startup(ctx context.Context) {
 		log.Printf("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", newKey)
 	}
 
+	if s.Webhooks != nil {
+		s.Webhooks.Start(ctx)
+	}
+
 	go s.keepaliveLoop(ctx)
 }
 

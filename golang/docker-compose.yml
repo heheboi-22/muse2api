@@ -21,3 +21,13 @@ services:
       - MUSE2API_CDP_PORT=19210
     volumes:
       - ../data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - wa-bot_default
+
+networks:
+  default: {}
+  wa-bot_default:
+    external: true

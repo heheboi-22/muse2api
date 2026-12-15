@@ -1558,6 +1558,46 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
   </form>
 </dialog>
 
+<dialog id="webhookDialog" class="proxy-dialog" aria-labelledby="webhookTitle" aria-describedby="webhookHelp">
+  <form id="webhookForm">
+    <h2 id="webhookTitle">Webhook 设置</h2>
+    <p class="hint" id="webhookHelp">按账号监听 Muse.ai 主动推送消息、网页端直接聊天回复及审批请求，并通过 HTTP POST 推送到目标地址（如 WA-Bot）。通过 API 发起的对话会自动去重，不会重复推送。</p>
+    <div id="whRuntime" class="hint" style="display:none;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,.04);margin-bottom:10px;white-space:pre-line"></div>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:10px">
+      <input id="whEnabled" type="checkbox" style="width:auto;margin:0">
+      <span>启用该账号的 Webhook 推送</span>
+    </label>
+    <label for="whUrl">Webhook URL</label>
+    <input id="whUrl" type="url" placeholder="http://127.0.0.1:8080/webhook/muse-events" autocomplete="off" spellcheck="false">
+    <label for="whSecret">Webhook Secret（可选，请求头 X-Webhook-Secret）</label>
+    <input id="whSecret" type="password" placeholder="留空表示不发送或保留已保存密钥" autocomplete="new-password">
+    <label id="whClearWrap" style="display:none;align-items:center;gap:8px;cursor:pointer;margin-top:4px;font-size:12px;color:var(--muted)">
+      <input id="whClearSecret" type="checkbox" style="width:auto;margin:0">
+      <span>清除已保存的 Secret</span>
+    </label>
+    <label style="margin-top:10px">订阅事件</label>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0;font-weight:normal">
+        <input id="whEvMessage" type="checkbox" checked style="width:auto;margin:0">
+        <span><code>message.created</code> — 主动消息 &amp; 网页端回复</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0;font-weight:normal">
+        <input id="whEvApproval" type="checkbox" checked style="width:auto;margin:0">
+        <span><code>approval.requested</code> — 工具/外发权限审批请求</span>
+      </label>
+    </div>
+    <label for="whInterval">轮询间隔（秒，3–60）</label>
+    <input id="whInterval" type="number" min="3" max="60" value="5">
+    <div id="whError" role="alert" style="color:var(--bad);font-size:12px;margin-top:6px"></div>
+    <div id="whResult" class="hint" role="status" aria-live="polite" style="white-space:pre-line;overflow-wrap:anywhere"></div>
+    <div class="proxy-actions">
+      <button type="button" class="ghost" id="whTest">测试推送</button>
+      <button type="button" class="ghost" onclick="$('webhookDialog').close()">取消</button>
+      <button type="submit" id="whSave">保存</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 /* ================= 界面语言 / UI language =================
  * 中文是源语言；英文通过下面的词典在渲染时替换（静态文本、动态插入的节点、alert/confirm/prompt）。
@@ -2530,6 +2570,7 @@ function expiryBadge(a){
 
 /* ================= 账号池 ================= */
 let accounts = [];
+let webhookStatuses = {};
 
 function proxyStatus(account){
   if (!account.proxy) return '';
@@ -2541,10 +2582,39 @@ function proxyStatus(account){
   return '<div class="proxy-summary" title="' + esc(title) + '">' + esc(t(label)) + '</div>';
 }
 
+function webhookStatus(account){
+  const wh = account.webhook;
+  if (!wh || !wh.enabled || !wh.url) return '';
+  const rt = webhookStatuses[account.id];
+  let cls = 'warn';
+  let text = 'Webhook · 待连接';
+  if (rt && rt.running && rt.connected && !rt.last_error) {
+    cls = 'ok';
+    text = `Webhook · 运行中 (${rt.delivered_count || 0})`;
+  } else if (rt && rt.last_error) {
+    cls = 'bad';
+    text = 'Webhook · 异常';
+  } else if (rt && rt.running) {
+    cls = 'warn';
+    text = 'Webhook · 连接中';
+  }
+  const tipParts = [wh.url];
+  if (rt && rt.last_poll_at) tipParts.push('最近轮询: ' + fmtTime(rt.last_poll_at));
+  if (rt && rt.last_error) tipParts.push('错误: ' + rt.last_error);
+  return `<div class="proxy-summary" style="margin-top:2px"><a href="javascript:void(0)" onclick="openWebhook('${account.id}')" class="badge ${cls}" style="text-decoration:none;font-size:10px;padding:1px 6px" title="${esc(tipParts.join(' | '))}">${esc(text)}</a></div>`;
+}
+
 async function loadPool(){
   try{
-    const d = await api('/admin/accounts');
+    const [d, whData] = await Promise.all([
+      api('/admin/accounts'),
+      api('/admin/webhooks/status').catch(() => ({webhooks: []})),
+    ]);
     accounts = d.accounts || [];
+    webhookStatuses = {};
+    for (const item of (whData?.webhooks || [])) {
+      if (item && item.account_id) webhookStatuses[item.account_id] = item;
+    }
     const st = d.stats || {};
     $('sTotal').textContent = st.total ?? accounts.length;
     $('sOk').textContent    = st.healthy ?? 0;
@@ -2586,7 +2656,7 @@ async function loadPool(){
                   : '<span class="badge warn">○ 未检测</span>';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="缺少核心 cookie，无法生成">缺核心</span>';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}</td>
+        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}${webhookStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
         <td>${badge}${miss}</td>
         <td>${expiryBadge(a)}</td>
@@ -2599,10 +2669,12 @@ async function loadPool(){
           <button class="ghost mini act-btn" onclick="testAcc('${a.id}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>测试</span></button>
           <button class="ghost mini act-btn" onclick="keepaliveOne('${a.id}')" title="静默刷新会话令牌与有效期"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span>保活</span></button>
           <button class="ghost mini act-btn" onclick="queryQuota('${a.id}', this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span>额度</span></button>
+          <button class="ghost mini act-btn" onclick="openWebhook('${a.id}')" title="配置该账号的主动消息与审批 Webhook"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>Webhook</span></button>
           <div class="more-wrap">
             <button class="ghost mini more-trigger" type="button" aria-label="更多操作" aria-expanded="false" onclick="toggleRowMenu(event, this)">···</button>
             <div class="more-menu" role="menu">
               <button type="button" role="menuitem" onclick="closeRowMenus();openProxy('${a.id}')">代理</button>
+              <button type="button" role="menuitem" onclick="closeRowMenus();openWebhook('${a.id}')">Webhook</button>
               <button type="button" role="menuitem" onclick="closeRowMenus();renameAcc('${a.id}','${esc(a.label)}')">改名</button>
               <button type="button" role="menuitem" onclick="closeRowMenus();updateCookies('${a.id}')">更新Cookie</button>
               <div class="menu-sep"></div>
@@ -2778,6 +2850,148 @@ async function testProxy(){
 $('proxyForm').addEventListener('submit', event => { event.preventDefault(); saveProxy(false); });
 $('proxyRemove').addEventListener('click', () => saveProxy(true));
 $('proxyTest').addEventListener('click', testProxy);
+
+let whAccountId = null;
+let whBusy = false;
+function updateWebhookControls(){
+  for (const id of ['whEnabled', 'whUrl', 'whSecret', 'whClearSecret', 'whEvMessage', 'whEvApproval', 'whInterval', 'whSave']) {
+    const el = $(id);
+    if (el) el.disabled = whBusy;
+  }
+  const urlVal = ($('whUrl')?.value || '').trim();
+  if ($('whTest')) $('whTest').disabled = whBusy || !urlVal;
+}
+function openWebhook(id){
+  const account = accounts.find(a => a.id === id);
+  if (!account) return;
+  whAccountId = id;
+  whBusy = false;
+  $('webhookForm').reset();
+  const wh = account.webhook || {};
+  $('webhookTitle').textContent = `Webhook · ${account.label || account.id}`;
+  $('whEnabled').checked = !!wh.enabled;
+  $('whUrl').value = wh.url || '';
+  $('whSecret').value = '';
+  $('whSecret').placeholder = wh.has_secret ? '已配置密钥（留空保留原密钥）' : '可选，作为 X-Webhook-Secret 请求头发送';
+  $('whClearSecret').checked = false;
+  $('whClearWrap').style.display = wh.has_secret ? 'flex' : 'none';
+  const evs = Array.isArray(wh.events) && wh.events.length ? wh.events : ['message.created', 'approval.requested'];
+  $('whEvMessage').checked = evs.includes('message.created');
+  $('whEvApproval').checked = evs.includes('approval.requested');
+  $('whInterval').value = wh.poll_interval_sec || 5;
+  $('whError').textContent = '';
+  $('whResult').textContent = '';
+
+  const rt = webhookStatuses[id];
+  if (rt && (rt.running || rt.last_poll_at || rt.last_error)) {
+    const lines = [
+      `状态：${rt.running ? (rt.connected ? '运行中（WebSocket 已连接）' : '运行中（等待连接）') : '未运行'}`,
+      `已推送：${rt.delivered_count || 0} 次  |  失败：${rt.failed_count || 0} 次`,
+    ];
+    if (rt.last_poll_at) lines.push('最近轮询：' + fmtTime(rt.last_poll_at));
+    if (rt.last_event_at) lines.push('最近推送：' + fmtTime(rt.last_event_at));
+    if (rt.last_error) lines.push('最近错误：' + rt.last_error);
+    $('whRuntime').textContent = lines.join('\n');
+    $('whRuntime').style.display = '';
+  } else {
+    $('whRuntime').style.display = 'none';
+  }
+
+  updateWebhookControls();
+  $('webhookDialog').showModal();
+  $('whUrl').focus();
+}
+$('webhookDialog').addEventListener('close', () => {
+  $('webhookForm').reset();
+  whAccountId = null;
+  whBusy = false;
+});
+$('webhookForm').addEventListener('input', () => {
+  $('whError').textContent = '';
+  updateWebhookControls();
+});
+async function saveWebhook(){
+  const id = whAccountId;
+  if (!id || whBusy) return;
+  const enabled = $('whEnabled').checked;
+  const url = $('whUrl').value.trim();
+  if (enabled && !url) {
+    $('whError').textContent = '启用 Webhook 时必须填写目标 URL';
+    return;
+  }
+  const events = [];
+  if ($('whEvMessage').checked) events.push('message.created');
+  if ($('whEvApproval').checked) events.push('approval.requested');
+  if (!events.length) {
+    $('whError').textContent = '请至少勾选一个订阅事件';
+    return;
+  }
+  const pollSec = Math.max(3, Math.min(60, parseInt($('whInterval').value, 10) || 5));
+  const payload = {
+    enabled,
+    url,
+    secret: $('whSecret').value.trim(),
+    clear_secret: $('whClearSecret').checked,
+    events,
+    poll_interval_sec: pollSec,
+  };
+  whBusy = true;
+  updateWebhookControls();
+  $('whError').textContent = '';
+  $('whResult').textContent = '';
+  try{
+    await api('/admin/accounts/' + encodeURIComponent(id) + '/webhook', {method:'POST', body:JSON.stringify(payload)});
+    if (whAccountId === id) $('webhookDialog').close();
+    toast(enabled ? 'Webhook 已保存并启动监听' : 'Webhook 已保存（未启用）', 'ok');
+    await loadPool();
+  }catch(e){
+    if (whAccountId === id) $('whError').textContent = e.message;
+  }finally{
+    if (whAccountId === id) { whBusy = false; updateWebhookControls(); }
+  }
+}
+async function testWebhook(){
+  const id = whAccountId;
+  if (!id || whBusy) return;
+  const url = $('whUrl').value.trim();
+  if (!url) {
+    $('whError').textContent = '请先填写 Webhook URL';
+    return;
+  }
+  whBusy = true;
+  updateWebhookControls();
+  $('whError').textContent = '';
+  $('whResult').style.color = '';
+  $('whResult').textContent = '正在发送 webhook.test 测试请求…';
+  try{
+    const r = await api('/admin/accounts/' + encodeURIComponent(id) + '/webhook/test', {
+      method:'POST',
+      body:JSON.stringify({
+        url,
+        secret: $('whSecret').value.trim(),
+        clear_secret: $('whClearSecret').checked,
+      }),
+    });
+    if (whAccountId === id) {
+      const lines = [
+        (r.ok ? '✓ 推送成功' : '✗ 推送失败') + ` (HTTP ${r.status_code || 0}, ${r.latency_ms ?? 0}ms)`,
+      ];
+      if (r.error) lines.push('错误：' + r.error);
+      if (r.response) lines.push('响应：' + r.response);
+      $('whResult').textContent = lines.join('\n');
+      $('whResult').style.color = r.ok ? 'var(--ok)' : 'var(--bad)';
+    }
+  }catch(e){
+    if (whAccountId === id) {
+      $('whResult').textContent = '';
+      $('whError').textContent = e.message;
+    }
+  }finally{
+    if (whAccountId === id) { whBusy = false; updateWebhookControls(); }
+  }
+}
+$('webhookForm').addEventListener('submit', event => { event.preventDefault(); saveWebhook(); });
+$('whTest').addEventListener('click', testWebhook);
 
 async function keepaliveOne(id){
   toast('正在为该账号执行会话静默续期…');

@@ -142,6 +142,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		var rawOut strings.Builder
 		streamAcc := accID
+		streamThread := reqThreadID
+		markedStart := false
+		markedAcc := accID
+		markedThread := reqThreadID
+		if s.Webhooks != nil && reqThreadID != "" {
+			s.Webhooks.MarkAPITurnStart(markedAcc, markedThread)
+			markedStart = true
+		}
 
 		var buf strings.Builder
 		mode := "" // "" | "text" | "maybe_tool"
@@ -162,6 +170,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			},
 			ThreadSink: func(tid string) {
 				s.Runner.Threads.Remember(tid, streamAcc)
+				if tid != "" {
+					streamThread = tid
+					if s.Webhooks != nil && !markedStart {
+						markedStart = true
+						markedAcc = streamAcc
+						markedThread = tid
+						s.Webhooks.MarkAPITurnStart(markedAcc, markedThread)
+					}
+				}
 			},
 		}, func(chunk string) error {
 			rawOut.WriteString(chunk)
@@ -194,6 +211,23 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		})
+
+		if s.Webhooks != nil {
+			finalAcc := streamAcc
+			if finalAcc == "" {
+				finalAcc = accID
+			}
+			finalTID := streamThread
+			if finalTID == "" {
+				finalTID = reqThreadID
+			}
+			if markedStart && (markedAcc != finalAcc || markedThread != finalTID) {
+				s.Webhooks.MarkAPITurnEnd(markedAcc, markedThread, "")
+			}
+			if finalTID != "" {
+				s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, rawOut.String())
+			}
+		}
 
 		if streamErr != nil {
 			var authErr *engine.MuseAuthError
@@ -257,6 +291,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var pendingApprovals []map[string]any
 	var out strings.Builder
 
+	markedStart := false
+	markedAcc := accID
+	markedThread := reqThreadID
+	if s.Webhooks != nil && reqThreadID != "" {
+		s.Webhooks.MarkAPITurnStart(markedAcc, markedThread)
+		markedStart = true
+	}
+
 	err = s.safeChatStream(r.Context(), ChatStreamParams{
 		Cookies:         cookies,
 		Expires:         expires,
@@ -269,6 +311,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ThreadSink: func(tid string) {
 			if tid != "" {
 				activeThread = tid
+				if s.Webhooks != nil && !markedStart {
+					markedStart = true
+					markedAcc = activeAccount
+					markedThread = tid
+					s.Webhooks.MarkAPITurnStart(markedAcc, markedThread)
+				}
 			}
 		},
 		AccountSink: func(aid string) {
@@ -285,6 +333,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		out.WriteString(chunk)
 		return nil
 	})
+	if s.Webhooks != nil {
+		finalTID := activeThread
+		if finalTID == "" {
+			finalTID = reqThreadID
+		}
+		finalAcc := activeAccount
+		if finalAcc == "" {
+			finalAcc = accID
+		}
+		if markedStart && (markedAcc != finalAcc || markedThread != finalTID) {
+			s.Webhooks.MarkAPITurnEnd(markedAcc, markedThread, "")
+		}
+		if finalTID != "" {
+			s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, out.String())
+		}
+		for _, app := range pendingApprovals {
+			if aid, _ := app["approval_id"].(string); aid != "" {
+				s.Webhooks.MarkApprovalSeen(finalAcc, aid)
+			}
+		}
+	}
 	if err != nil {
 		writeHTTPError(w, r, err)
 		return

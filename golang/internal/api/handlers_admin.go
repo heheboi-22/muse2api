@@ -31,6 +31,7 @@ import (
 	"muse2api/internal/store"
 	"muse2api/internal/thumbnails"
 	"muse2api/internal/timing"
+	"muse2api/internal/webhook"
 )
 
 const proxyTestReceiptTTL = 300 * time.Second
@@ -324,6 +325,9 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, r, err)
 		return
 	}
+	if s.Webhooks != nil {
+		s.Webhooks.Reconcile()
+	}
 	WriteJSON(w, http.StatusOK, store.PublicAccount(acc))
 }
 
@@ -478,7 +482,138 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	s.proxyReceiptMu.Lock()
 	delete(s.proxyReceipts, aid)
 	s.proxyReceiptMu.Unlock()
+	if s.Webhooks != nil {
+		s.Webhooks.Reconcile()
+	}
 	WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": aid})
+}
+
+type webhookSaveRequest struct {
+	Enabled         bool     `json:"enabled"`
+	URL             string   `json:"url"`
+	Secret          string   `json:"secret"`
+	ClearSecret     bool     `json:"clear_secret"`
+	Events          []string `json:"events"`
+	PollIntervalSec int      `json:"poll_interval_sec"`
+}
+
+func (s *Server) handleSaveAccountWebhook(w http.ResponseWriter, r *http.Request) {
+	aid := chi.URLParam(r, "aid")
+	existing := s.Store.GetAccount(aid)
+	if existing == nil {
+		WriteError(w, r, http.StatusNotFound, "账号不存在", nil)
+		return
+	}
+
+	var req webhookSaveRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeHTTPError(w, r, err)
+		return
+	}
+
+	prevCfg := webhook.ParseConfig(existing["webhook"])
+	nextCfg, err := webhook.ValidateAndNormalize(webhook.Config{
+		Enabled:         req.Enabled,
+		URL:             req.URL,
+		Secret:          req.Secret,
+		Events:          req.Events,
+		PollIntervalSec: req.PollIntervalSec,
+	}, prevCfg.Secret, req.ClearSecret)
+	if err != nil {
+		WriteError(w, r, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+
+	updated := s.Store.UpdateAccount(aid, map[string]any{
+		"webhook": nextCfg.ToMap(),
+	})
+	if s.Webhooks != nil {
+		s.Webhooks.Reconcile()
+	}
+	WriteJSON(w, http.StatusOK, store.PublicAccount(updated))
+}
+
+type webhookTestRequest struct {
+	URL         string `json:"url"`
+	Secret      string `json:"secret"`
+	ClearSecret bool   `json:"clear_secret"`
+}
+
+func (s *Server) handleTestAccountWebhook(w http.ResponseWriter, r *http.Request) {
+	aid := chi.URLParam(r, "aid")
+	acc := s.Store.GetAccount(aid)
+	if acc == nil {
+		WriteError(w, r, http.StatusNotFound, "账号不存在", nil)
+		return
+	}
+
+	var req webhookTestRequest
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				WriteError(w, r, http.StatusUnprocessableEntity, "请求参数校验失败："+err.Error(), nil)
+				return
+			}
+		}
+	}
+
+	saved := webhook.ParseConfig(acc["webhook"])
+	targetURL := strings.TrimSpace(req.URL)
+	if targetURL == "" {
+		targetURL = saved.URL
+	}
+	if targetURL == "" {
+		WriteError(w, r, http.StatusBadRequest, "请先填写 Webhook URL", nil)
+		return
+	}
+	if _, err := webhook.ValidateAndNormalize(webhook.Config{Enabled: true, URL: targetURL}, "", false); err != nil {
+		WriteError(w, r, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+
+	secret := strings.TrimSpace(req.Secret)
+	if req.ClearSecret {
+		secret = ""
+	} else if secret == "" {
+		secret = saved.Secret
+	}
+
+	label, _ := acc["label"].(string)
+	if label == "" {
+		label = aid
+	}
+
+	var disp *webhook.Dispatcher
+	if s.Webhooks != nil {
+		disp = s.Webhooks.Dispatcher()
+	} else {
+		disp = webhook.NewDispatcher()
+	}
+
+	res := disp.SendOnce(r.Context(), targetURL, secret, webhook.Payload{
+		Event:        webhook.EventWebhookTest,
+		AccountID:    aid,
+		AccountLabel: label,
+		Role:         "system",
+		Content:      "Test webhook from Muse2API (" + label + ")",
+		Timestamp:    time.Now().Unix(),
+	})
+	WriteJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWebhooksStatus(w http.ResponseWriter, r *http.Request) {
+	var list []webhook.WatcherStatus
+	if s.Webhooks != nil {
+		list = s.Webhooks.Statuses()
+	}
+	if list == nil {
+		list = []webhook.WatcherStatus{}
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"webhooks": list,
+	})
 }
 
 func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {

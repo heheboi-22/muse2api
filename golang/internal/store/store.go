@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -280,6 +281,12 @@ func PublicAccount(acc map[string]any) map[string]any {
 		cp["proxy"] = nil
 	} else {
 		cp["proxy"] = pubProxy
+	}
+	if rawWh, ok := cp["webhook"].(map[string]any); ok && rawWh != nil {
+		sec, _ := rawWh["secret"].(string)
+		delete(rawWh, "secret")
+		rawWh["has_secret"] = strings.TrimSpace(sec) != ""
+		cp["webhook"] = rawWh
 	}
 	cp["cookie_count"] = len(ck)
 	return cp

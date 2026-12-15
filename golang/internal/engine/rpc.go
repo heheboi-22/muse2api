@@ -445,3 +445,165 @@ func minDuration(a, b time.Duration) time.Duration {
 	}
 	return b
 }
+
+// SessionSummary represents a Muse.ai thread entry returned by HatchRpc sessions.list.
+type SessionSummary struct {
+	SessionID   string `json:"session_id"`
+	Title       string `json:"title"`
+	Status      string `json:"status"`
+	Snippet     string `json:"snippet"`
+	UnreadCount int    `json:"unread_count"`
+	UpdatedAtMs int64  `json:"updated_at_ms"`
+	CreatedAtMs int64  `json:"created_at_ms"`
+	Archived    bool   `json:"archived"`
+}
+
+// ChatHistoryEvent represents a message entry returned by HatchRpc chat.history.
+type ChatHistoryEvent struct {
+	EventName            string `json:"event_name"`
+	MessageID            string `json:"message_id"`
+	DisplayText          string `json:"display_text"`
+	DisplayTextReady     bool   `json:"display_text_ready"`
+	DisplayTextUpdatedMs int64  `json:"display_text_updated_at_ms"`
+	ChatID               string `json:"chat_id"`
+	OriginatingChannel   string `json:"originating_channel"`
+}
+
+// ListSessionsOnCurrentPage queries HatchRpc sessions.list on the already-open page.
+func (s *WorkerSession) ListSessionsOnCurrentPage(ctx context.Context, limit int, timeout time.Duration) ([]SessionSummary, error) {
+	if s.Page == nil {
+		return nil, &MuseGenerationError{Msg: "页面未就绪"}
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	js := fmt.Sprintf(`(async function(){
+		%s
+		if (!rpc) {
+			return JSON.stringify({ok: false, error: 'HatchRpc context not found in page'});
+		}
+		try {
+			if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {
+				await rpc.ensureLiveConnection();
+			}
+			var res = await rpc.sendRequest('sessions.list', {limit: %d});
+			var raw = (res && Array.isArray(res.sessions)) ? res.sessions : [];
+			var out = raw.map(function(it){
+				return {
+					session_id: String((it && it.session_id) || ''),
+					title: String((it && it.title) || ''),
+					status: String((it && it.status) || ''),
+					snippet: String((it && it.snippet) || ''),
+					unread_count: Number((it && it.unread_count) || 0),
+					updated_at_ms: Number((it && it.updated_at_ms) || 0),
+					created_at_ms: Number((it && it.created_at_ms) || 0),
+					archived: Boolean(it && it.archived)
+				};
+			});
+			return JSON.stringify({ok: true, sessions: out});
+		} catch (e) {
+			return JSON.stringify({ok: false, error: (e && e.message) ? String(e.message) : String(e)});
+		}
+	})()`, findHatchRPCJS, limit)
+
+	raw, err := s.Page.JS(ctx, js, true, timeout)
+	if err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("获取会话列表失败: %v", err)}
+	}
+	rawStr, _ := raw.(string)
+	if rawStr == "" {
+		return nil, &MuseGenerationError{Msg: "获取会话列表返回空结果"}
+	}
+	var resp struct {
+		OK       bool             `json:"ok"`
+		Error    string           `json:"error"`
+		Sessions []SessionSummary `json:"sessions"`
+	}
+	if err := json.Unmarshal([]byte(rawStr), &resp); err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("解析会话列表失败: %v", err)}
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if msg == "" {
+			msg = "获取会话列表失败"
+		}
+		return nil, &MuseGenerationError{Msg: msg}
+	}
+	return resp.Sessions, nil
+}
+
+// GetChatHistoryOnCurrentPage queries HatchRpc chat.history for a specific session on the already-open page.
+func (s *WorkerSession) GetChatHistoryOnCurrentPage(ctx context.Context, sessionID string, limit int, timeout time.Duration) ([]ChatHistoryEvent, error) {
+	tid := strings.TrimSpace(sessionID)
+	if tid == "" {
+		return nil, &ValidationError{Msg: "session_id 不能为空"}
+	}
+	if s.Page == nil {
+		return nil, &MuseGenerationError{Msg: "页面未就绪"}
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	tidJSON, _ := json.Marshal(tid)
+	js := fmt.Sprintf(`(async function(){
+		var tid = %s;
+		%s
+		if (!rpc) {
+			return JSON.stringify({ok: false, error: 'HatchRpc context not found in page'});
+		}
+		try {
+			if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {
+				await rpc.ensureLiveConnection();
+			}
+			var res = await rpc.sendRequest('chat.history', {session_id: tid, limit: %d});
+			var raw = (res && Array.isArray(res.chat_events)) ? res.chat_events : [];
+			var out = raw.map(function(ev){
+				var cc = (ev && ev.chat_context && typeof ev.chat_context === 'object') ? ev.chat_context : {};
+				return {
+					event_name: String((ev && ev.event_name) || ''),
+					message_id: String((ev && ev.message_id) || ''),
+					display_text: String((ev && ev.display_text) || ''),
+					display_text_ready: Boolean(ev && ev.display_text_ready),
+					display_text_updated_at_ms: Number((ev && ev.display_text_updated_at_ms) || 0),
+					chat_id: String(cc.chat_id || tid),
+					originating_channel: String(cc.originating_channel || '')
+				};
+			});
+			return JSON.stringify({ok: true, chat_events: out});
+		} catch (e) {
+			return JSON.stringify({ok: false, error: (e && e.message) ? String(e.message) : String(e)});
+		}
+	})()`, string(tidJSON), findHatchRPCJS, limit)
+
+	raw, err := s.Page.JS(ctx, js, true, timeout)
+	if err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("获取会话历史失败 (%s): %v", tid, err)}
+	}
+	rawStr, _ := raw.(string)
+	if rawStr == "" {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("获取会话历史返回空结果 (%s)", tid)}
+	}
+	var resp struct {
+		OK         bool               `json:"ok"`
+		Error      string             `json:"error"`
+		ChatEvents []ChatHistoryEvent `json:"chat_events"`
+	}
+	if err := json.Unmarshal([]byte(rawStr), &resp); err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("解析会话历史失败 (%s): %v", tid, err)}
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if msg == "" {
+			msg = fmt.Sprintf("获取会话历史失败 (%s)", tid)
+		}
+		return nil, &MuseGenerationError{Msg: msg}
+	}
+	return resp.ChatEvents, nil
+}
+
