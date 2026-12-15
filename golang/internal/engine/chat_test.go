@@ -42,6 +42,96 @@ func TestComputeStreamDelta(t *testing.T) {
 	if d != "" || sent != "keep" {
 		t.Fatalf("empty cur: d=%q sent=%q", d, sent)
 	}
+
+	// 5. Trailing closing delimiter in sent does not eat characters from growing bold span
+	d, sent = ComputeStreamDelta("- **Demo di depan Kantor**", "- **Demo di depan Kantor PBB Jakarta ricuh,**", false)
+	if d != " PBB Jakarta ricuh,**" || sent != "- **Demo di depan Kantor PBB Jakarta ricuh,**" {
+		t.Fatalf("growing bold fallback: d=%q sent=%q", d, sent)
+	}
+}
+
+func TestChatStreamTurnGrowingBoldMarkdown(t *testing.T) {
+	polls := []string{
+		`{"cnt":0,"total":0,"txt":"","stop":false}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor**","stop":true}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor PBB Jakarta ricuh,**","stop":true}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor PBB Jakarta ricuh,** 19 polisi terluka.\n- **4**","stop":true}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor PBB Jakarta ricuh,** 19 polisi terluka.\n- **4 provinsi siaga bencana**","stop":true}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor PBB Jakarta ricuh,** 19 polisi terluka.\n- **4 provinsi siaga bencana jelang Nataru:**","stop":true}`,
+		`{"cnt":1,"total":1,"txt":"- **Demo di depan Kantor PBB Jakarta ricuh,** 19 polisi terluka.\n- **4 provinsi siaga bencana jelang Nataru:**","stop":false}`,
+	}
+	var pollCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int64          `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				return
+			}
+			expr, _ := req.Params["expression"].(string)
+			var val any = true
+			switch {
+			case strings.Contains(expr, "nonEmpty"):
+				idx := int(pollCount.Add(1)) - 1
+				if idx >= len(polls) {
+					idx = len(polls) - 1
+				}
+				val = polls[idx]
+			case strings.Contains(expr, "baseBubbleCount"):
+				val = `{"items":[],"pending":false}`
+			case strings.Contains(expr, "getBoundingClientRect"):
+				val = `{"x":100,"y":200}`
+			case strings.Contains(expr, "HTMLTextAreaElement"):
+				val = 5
+			case strings.Contains(expr, "no-button"):
+				val = "clicked"
+			}
+			resp := map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"result": map[string]any{"value": val}},
+			}
+			b, _ := json.Marshal(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, b)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := cdp.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	t.Setenv("MUSE2API_DATA_DIR", t.TempDir())
+	eng := New(config.Load())
+	sess := eng.NewSession(nil, false)
+	sess.Page = client
+
+	var chunks []string
+	err = sess.chatStreamTurn(context.Background(), "berita hari ini", 10*time.Second, nil, func(c string) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("chatStreamTurn: %v", err)
+	}
+	got := strings.Join(chunks, "")
+	want := "- **Demo di depan Kantor PBB Jakarta ricuh,** 19 polisi terluka.\n- **4 provinsi siaga bencana jelang Nataru:**"
+	if got != want {
+		t.Fatalf("streaming bold mismatch:\ngot:  %q\nwant: %q\nchunks=%v", got, want, chunks)
+	}
 }
 
 func TestChatStreamTurnMockCDP(t *testing.T) {

@@ -249,6 +249,29 @@ func (s *WorkerSession) Send(ctx context.Context, prompt string) (string, error)
 	return clicked, nil
 }
 
+// trimTrailingStreamDelimiters strips potentially premature closing Markdown
+// delimiters (`**`, `*`, `` ` ``, fenced ```` ``` ````) from the tail of a
+// still-streaming DOM snapshot so ComputeStreamDelta won't emit closing markers
+// before an inline or fenced element finishes growing.
+func trimTrailingStreamDelimiters(s string) string {
+	cur := s
+	for {
+		trimmed := strings.TrimRight(cur, " \t\r\n")
+		switch {
+		case strings.HasSuffix(trimmed, "```"):
+			cur = strings.TrimRight(strings.TrimSuffix(trimmed, "```"), " \t\r\n")
+		case strings.HasSuffix(trimmed, "**"):
+			cur = strings.TrimSuffix(trimmed, "**")
+		case strings.HasSuffix(trimmed, "*"):
+			cur = strings.TrimSuffix(trimmed, "*")
+		case strings.HasSuffix(trimmed, "`"):
+			cur = strings.TrimSuffix(trimmed, "`")
+		default:
+			return cur
+		}
+	}
+}
+
 // ComputeStreamDelta computes incremental text delta using rune-safe anchoring (32/20/12).
 func ComputeStreamDelta(sent, cur string, newBubble bool) (string, string) {
 	if cur == "" {
@@ -279,6 +302,24 @@ func ComputeStreamDelta(sent, cur string, newBubble bool) (string, string) {
 			anchor := tailRunes[len(tailRunes)-anchorLen:]
 			if pos := indexRunesFrom(curRunes, anchor, searchFrom); pos != -1 {
 				return string(curRunes[pos+len(anchor):]), cur
+			}
+		}
+	}
+	if stripped := trimTrailingStreamDelimiters(tailSrc); stripped != "" && stripped != tailSrc {
+		if strings.HasPrefix(cur, stripped) {
+			return cur[len(stripped):], cur
+		}
+		strippedRunes := []rune(stripped)
+		strippedSearchFrom := len(strippedRunes) - 160
+		if strippedSearchFrom < 0 {
+			strippedSearchFrom = 0
+		}
+		for _, anchorLen := range []int{32, 20, 12} {
+			if len(strippedRunes) >= anchorLen {
+				anchor := strippedRunes[len(strippedRunes)-anchorLen:]
+				if pos := indexRunesFrom(curRunes, anchor, strippedSearchFrom); pos != -1 {
+					return string(curRunes[pos+len(anchor):]), cur
+				}
 			}
 		}
 	}
@@ -695,11 +736,32 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 	if deadline.Before(firstTokenDeadline) {
 		firstTokenDeadline = deadline
 	}
-	sent, last := "", ""
+	sent, last, rawLast := "", "", ""
 	lastCnt := baseAgent
 	stable := 0
 	gotFirst := false
+	hasAnyEmitted := false
+	pendingNewBubble := false
 	lastApprovalPoll := tSent
+
+	flushTail := func() error {
+		if rawLast == "" || rawLast == sent {
+			return nil
+		}
+		var delta string
+		if pendingNewBubble {
+			delta = "\n\n" + rawLast
+			sent = rawLast
+			pendingNewBubble = false
+		} else {
+			delta, sent = ComputeStreamDelta(sent, rawLast, false)
+		}
+		if delta != "" {
+			hasAnyEmitted = true
+			return onChunk(delta)
+		}
+		return nil
+	}
 
 	checkNewApprovals := func() []map[string]any {
 		if approvalSink == nil {
@@ -775,9 +837,21 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 			continue
 		}
 
+		candidate := cur
+		if hasStop {
+			candidate = trimTrailingStreamDelimiters(cur)
+		}
+		rawLast = cur
+		if candidate == "" {
+			last = cur
+			lastCnt = cnt
+			gotFirst = true
+			break
+		}
 		var delta string
-		delta, sent = ComputeStreamDelta(sent, cur, false)
+		delta, sent = ComputeStreamDelta(sent, candidate, false)
 		if delta != "" {
+			hasAnyEmitted = true
 			if err := onChunk(delta); err != nil {
 				return err
 			}
@@ -808,6 +882,9 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 		cnt, cur, hasStop := s.pollChat(ctx)
 		if cur == "" {
 			if !hasStop {
+				if err := flushTail(); err != nil {
+					return err
+				}
 				stable++
 				if stable >= 10 {
 					return s.emitChatImages(ctx, baseAgent, baseImgSrcs, sent, onChunk)
@@ -818,17 +895,45 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 
 		if cur != last || cnt > lastCnt {
 			newBubble := cnt > lastCnt
-			var delta string
-			delta, sent = ComputeStreamDelta(sent, cur, newBubble)
-			if delta != "" {
-				if err := onChunk(delta); err != nil {
+			if newBubble {
+				if err := flushTail(); err != nil {
 					return err
+				}
+				if hasAnyEmitted {
+					pendingNewBubble = true
+				}
+				sent = ""
+			}
+			rawLast = cur
+			candidate := cur
+			if hasStop {
+				candidate = trimTrailingStreamDelimiters(cur)
+			}
+			if candidate != "" {
+				var delta string
+				if pendingNewBubble {
+					delta = "\n\n" + candidate
+					sent = candidate
+					pendingNewBubble = false
+				} else {
+					delta, sent = ComputeStreamDelta(sent, candidate, false)
+				}
+				if delta != "" {
+					hasAnyEmitted = true
+					if err := onChunk(delta); err != nil {
+						return err
+					}
 				}
 			}
 			last = cur
 			lastCnt = cnt
 			stable = 0
 		} else {
+			if !hasStop {
+				if err := flushTail(); err != nil {
+					return err
+				}
+			}
 			stable++
 			if !hasStop && stable >= 10 {
 				if pending := checkNewApprovals(); len(pending) > 0 {
@@ -841,12 +946,18 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 				if now.Sub(lastApprovalPoll) >= 2500*time.Millisecond {
 					lastApprovalPoll = now
 					if pending := checkNewApprovals(); len(pending) > 0 {
+						if err := flushTail(); err != nil {
+							return err
+						}
 						approvalSink(pending)
 						return s.emitChatImages(ctx, baseAgent, baseImgSrcs, sent, onChunk)
 					}
 				}
 			}
 			if hasStop && stable >= 1500 {
+				if err := flushTail(); err != nil {
+					return err
+				}
 				return s.emitChatImages(ctx, baseAgent, baseImgSrcs, sent, onChunk)
 			}
 		}

@@ -16,6 +16,7 @@ services:
       - MUSE2API_HOME=/app
       - MUSE2API_HOST=0.0.0.0
       - MUSE2API_PORT=18610
+      - MUSE2API_PUBLIC_BASE=https://muse4ai.alyza.my.id
       - MUSE2API_CHROMIUM=/usr/bin/chromium
       - MUSE2API_CDP_PORT=19210
     volumes:
