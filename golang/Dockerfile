@@ -1,5 +1,16 @@
 # syntax=docker/dockerfile:1
 
+FROM node:24-slim AS frontend-builder
+
+WORKDIR /src/frontend
+RUN npm install -g pnpm@12
+
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile --ignore-scripts
+
+COPY frontend/ ./
+RUN pnpm build
+
 FROM golang:1.23-bookworm AS builder
 
 WORKDIR /src/golang
@@ -41,8 +52,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=builder /out/muse2api /app/muse2api
-COPY admin.html version.json /app/
-COPY web /app/web
+COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
+COPY version.json /app/
 COPY extension /app/extension
 COPY tools /app/tools
 

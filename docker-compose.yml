@@ -11,7 +11,7 @@ services:
       # Admin & API auth key (leave empty to auto-generate into data/)
       - MUSE2API_KEY=${MUSE2API_KEY:-}
       # Public base URL behind Cloudflare Tunnel
-      - MUSE2API_PUBLIC_BASE=https://muse4ai.alyza.my.id
+      - MUSE2API_PUBLIC_BASE=https://muse2api.alyza.my.id
       # Timeout configs (seconds)
       - MUSE2API_IMAGE_TIMEOUT=240
       - MUSE2API_VIDEO_TIMEOUT=600

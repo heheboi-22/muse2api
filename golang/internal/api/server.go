@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -137,16 +138,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildRouter() chi.Router {
 	r := chi.NewRouter()
 	r.Use(corsMiddleware)
-	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		WriteError(w, r, http.StatusNotFound, "Not Found", nil)
-	})
+	r.NotFound(s.handleSPANotFound)
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, http.StatusMethodNotAllowed, "Method Not Allowed", nil)
 	})
 
-	// Static / Health (no auth)
-	r.Get("/", s.handleAdminHTML)
-	r.Get("/admin", s.handleAdminHTML)
+	// Static SPA & Health (no auth)
+	r.Get("/", s.handleSPAIndex)
+	r.Get("/admin", s.handleAdminRedirect)
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 
@@ -304,22 +303,74 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminHTML(w http.ResponseWriter, r *http.Request) {
-	p := filepath.Join(s.BaseDir, "admin.html")
-	data, err := os.ReadFile(p)
-	var body string
-	if err != nil {
-		body = "<!doctype html><meta charset=utf-8><body style='background:#0b0f19;color:#e6e8ee;font-family:system-ui;padding:40px'>" +
-			"<h2>muse2api</h2><p>管理页面文件 admin.html 缺失。</p>" +
-			"<p>接口可用：<code>/v1/images/generations</code>、<code>/v1/videos</code></p></body>"
-	} else {
-		body = string(data)
+func (s *Server) frontendDistDir() string {
+	primary := filepath.Join(s.BaseDir, "frontend", "dist")
+	if st, err := os.Stat(filepath.Join(primary, "index.html")); err == nil && !st.IsDir() {
+		return primary
 	}
+	alt := filepath.Join(s.BaseDir, "..", "frontend", "dist")
+	if st, err := os.Stat(filepath.Join(alt, "index.html")); err == nil && !st.IsDir() {
+		return alt
+	}
+	return primary
+}
+
+func (s *Server) handleAdminRedirect(w http.ResponseWriter, r *http.Request) {
+	target := "/"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (s *Server) handleSPAIndex(w http.ResponseWriter, r *http.Request) {
+	indexPath := filepath.Join(s.frontendDistDir(), "index.html")
+	data, err := os.ReadFile(indexPath)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.Header().Set("Pragma", "no-cache")
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;padding:40px'><h2>Muse2API</h2><p>Frontend bundle (frontend/dist/index.html) is not built yet.</p></body>")
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, body)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleSPANotFound(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
+		strings.HasPrefix(p, "/v1/") || p == "/v1" ||
+		strings.HasPrefix(p, "/admin/") || p == "/admin" {
+		WriteError(w, r, http.StatusNotFound, "Not Found", nil)
+		return
+	}
+
+	cleaned := path.Clean("/" + p)
+	rel := strings.TrimPrefix(cleaned, "/")
+	distDir := s.frontendDistDir()
+
+	if rel != "" && rel != "." {
+		candidate := filepath.Join(distDir, filepath.FromSlash(rel))
+		absDist, errDist := filepath.Abs(distDir)
+		absCand, errCand := filepath.Abs(candidate)
+		if errDist == nil && errCand == nil && strings.HasPrefix(absCand, absDist+string(os.PathSeparator)) {
+			if st, err := os.Stat(absCand); err == nil && !st.IsDir() {
+				if strings.HasPrefix(cleaned, "/assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				http.ServeFile(w, r, absCand)
+				return
+			}
+		}
+		if strings.HasPrefix(cleaned, "/assets/") {
+			WriteError(w, r, http.StatusNotFound, "Not Found", nil)
+			return
+		}
+	}
+
+	s.handleSPAIndex(w, r)
 }
 
 // ---- shared helpers ----

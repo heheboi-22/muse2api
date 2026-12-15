@@ -64,3 +64,7 @@ Thumbs.db
 
 # Independent generation queue settings
 data/generation-queue.json
+
+# Node / Frontend
+node_modules/
+.vite/

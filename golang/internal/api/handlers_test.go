@@ -69,7 +69,9 @@ func newTestServer(t *testing.T, withAccount bool) (*Server, string) {
 	}
 	_ = os.WriteFile(filepath.Join(extDir, "manifest.json"), []byte(`{"manifest_version":3,"name":"muse2api"}`), 0o644)
 	_ = os.WriteFile(filepath.Join(extDir, "popup.js"), []byte(`console.log("ok");`), 0o644)
-	_ = os.WriteFile(filepath.Join(tmp, "admin.html"), []byte("<!doctype html><title>muse2api</title>"), 0o644)
+	feDistDir := filepath.Join(tmp, "frontend", "dist")
+	_ = os.MkdirAll(feDistDir, 0o755)
+	_ = os.WriteFile(filepath.Join(feDistDir, "index.html"), []byte("<!doctype html><title>muse2api</title>"), 0o644)
 
 	st := store.New(cfg)
 	qp := timing.NewQueuePolicy(filepath.Join(cfg.DataDir(), "generation_queue.json"))
