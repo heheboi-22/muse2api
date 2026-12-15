@@ -1,0 +1,447 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var ValidApprovalDecisions = map[string]bool{
+	"allow_once":    true,
+	"allow_session": true,
+	"allow_always":  true,
+	"deny":          true,
+	"deny_always":   true,
+}
+
+// ValidationError signals an invalid caller argument (maps to HTTP 400).
+type ValidationError struct {
+	Msg string
+}
+
+func (e *ValidationError) Error() string { return e.Msg }
+
+// NormalizeApproval converts a raw HatchRpc approval payload to the exact API schema.
+func NormalizeApproval(item map[string]any) map[string]any {
+	trace, _ := item["runtime_request_trace"].(map[string]any)
+	displayName := strVal(item["display_name"])
+	if displayName == "" {
+		displayName = strVal(item["connector_name"])
+	}
+	if displayName == "" {
+		displayName = "Muse Action"
+	}
+
+	var decOpts []any
+	if rawOpts, ok := item["decision_options"].([]any); ok && len(rawOpts) > 0 {
+		decOpts = append([]any(nil), rawOpts...)
+	} else if rawStrs, ok := item["decision_options"].([]string); ok && len(rawStrs) > 0 {
+		for _, s := range rawStrs {
+			decOpts = append(decOpts, s)
+		}
+	} else {
+		decOpts = []any{"allow_once", "deny"}
+	}
+
+	var threadID any
+	if trace != nil && trace["thread_id"] != nil && trace["thread_id"] != "" {
+		threadID = trace["thread_id"]
+	} else {
+		threadID = item["thread_id"]
+	}
+
+	return map[string]any{
+		"approval_id":           strVal(item["approval_id"]),
+		"display_name":          displayName,
+		"action_label":          strVal(item["action_label"]),
+		"approval_phrase":       strVal(item["approval_phrase"]),
+		"rich_explanation":      strVal(item["rich_explanation"]),
+		"payload_preview":       strVal(item["payload_preview"]),
+		"reason":                strVal(item["reason"]),
+		"decision_options":      decOpts,
+		"message_revision":      item["message_revision"],
+		"thread_id":             threadID,
+		"requested_at_ms":       item["requested_at_ms"],
+		"request_expires_at_ms": item["request_expires_at_ms"],
+		"requester_source":      strVal(item["requester_source"]),
+	}
+}
+
+func strVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func parseRPCResponse(raw any) map[string]any {
+	switch x := raw.(type) {
+	case string:
+		var m map[string]any
+		if err := json.Unmarshal([]byte(x), &m); err == nil && m != nil {
+			return m
+		}
+		return map[string]any{"ok": false, "error": fmt.Sprintf("invalid rpc response: %q", x)}
+	case map[string]any:
+		return x
+	default:
+		return map[string]any{"ok": false, "error": fmt.Sprintf("invalid rpc response: %v", raw)}
+	}
+}
+
+func (s *WorkerSession) ListPendingApprovalsOnCurrentPage(ctx context.Context, timeout time.Duration) ([]map[string]any, error) {
+	if s.Page == nil {
+		return nil, &MuseGenerationError{Msg: "页面未就绪"}
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	js := fmt.Sprintf(`(async function(){
+		%s
+		if (!rpc) {
+			return JSON.stringify({ok: false, error: 'HatchRpc context not found in page'});
+		}
+		try {
+			if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {
+				await rpc.ensureLiveConnection();
+			}
+			var res = await rpc.sendRequest('egress.approvals', {});
+			var pending = (res && Array.isArray(res.pending)) ? res.pending : [];
+			return JSON.stringify({ok: true, emitted_at_ms: (res && res.emitted_at_ms) || null, pending: pending});
+		} catch (e) {
+			return JSON.stringify({ok: false, error: (e && e.message) ? String(e.message) : String(e)});
+		}
+	})()`, findHatchRPCJS)
+
+	raw, err := s.Page.JS(ctx, js, true, timeout)
+	if err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("获取待审批列表失败: %v", err)}
+	}
+	data := parseRPCResponse(raw)
+	if ok, _ := data["ok"].(bool); !ok {
+		msg := strVal(data["error"])
+		if msg == "" {
+			msg = "获取待审批列表失败"
+		}
+		return nil, &MuseGenerationError{Msg: msg}
+	}
+	rawPending, _ := data["pending"].([]any)
+	out := make([]map[string]any, 0, len(rawPending))
+	for _, it := range rawPending {
+		if m, ok := it.(map[string]any); ok {
+			out = append(out, NormalizeApproval(m))
+		}
+	}
+	return out, nil
+}
+
+func (s *WorkerSession) DecideApprovalOnCurrentPage(ctx context.Context, approvalID, decision string, expectedMessageRevision *int, timeout time.Duration) (map[string]any, error) {
+	aid := strings.TrimSpace(approvalID)
+	dec := strings.TrimSpace(decision)
+	if dec == "" {
+		dec = "allow_once"
+	}
+	if aid == "" {
+		return nil, &ValidationError{Msg: "approval_id 不能为空"}
+	}
+	if !ValidApprovalDecisions[dec] {
+		return nil, &ValidationError{Msg: fmt.Sprintf("不支持的 decision: %s", dec)}
+	}
+	if s.Page == nil {
+		return nil, &MuseGenerationError{Msg: "页面未就绪"}
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+
+	payload := map[string]any{
+		"approval_id": aid,
+		"decision":    dec,
+	}
+	if expectedMessageRevision != nil {
+		payload["expected_message_revision"] = *expectedMessageRevision
+	}
+	payloadJSON, _ := json.Marshal(payload)
+
+	js := fmt.Sprintf(`(async function(){
+		var payload = %s;
+		%s
+		if (!rpc) {
+			return JSON.stringify({ok: false, error: 'HatchRpc context not found in page'});
+		}
+		try {
+			if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {
+				await rpc.ensureLiveConnection();
+			}
+			var res = await rpc.sendRequest('egress.approval.decide', payload);
+			if (!res || typeof res.approval !== 'object' || res.approval === null) {
+				return JSON.stringify({ok: false, error: 'egress.approval.decide returned empty approval', raw: res || null});
+			}
+			return JSON.stringify({ok: true, approval: res.approval});
+		} catch (e) {
+			return JSON.stringify({ok: false, error: (e && e.message) ? String(e.message) : String(e)});
+		}
+	})()`, string(payloadJSON), findHatchRPCJS)
+
+	raw, err := s.Page.JS(ctx, js, true, timeout)
+	if err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("审批操作失败 (%s): %v", aid, err)}
+	}
+	data := parseRPCResponse(raw)
+	if ok, _ := data["ok"].(bool); !ok {
+		msg := strVal(data["error"])
+		if msg == "" {
+			msg = fmt.Sprintf("审批操作失败 (%s)", aid)
+		}
+		return nil, &MuseGenerationError{Msg: msg}
+	}
+	var normApp any = data["approval"]
+	if m, ok := data["approval"].(map[string]any); ok {
+		normApp = NormalizeApproval(m)
+	}
+	return map[string]any{
+		"ok":          true,
+		"approval_id": aid,
+		"decision":    dec,
+		"approval":    normApp,
+	}, nil
+}
+
+func normalizeRPCTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 30 * time.Second
+	}
+	if timeout < 10*time.Second {
+		return 10 * time.Second
+	}
+	return timeout
+}
+
+func (s *WorkerSession) ListApprovals(ctx context.Context, cookies map[string]string, expires map[string]int64, timeout time.Duration, accountID string) ([]map[string]any, error) {
+	timeout = normalizeRPCTimeout(timeout)
+	if _, err := s.EnsurePage(ctx, cookies, expires, accountID); err != nil {
+		return nil, err
+	}
+	wsTimeout := 15 * time.Second
+	if timeout < wsTimeout {
+		wsTimeout = timeout
+	}
+	if !s.WaitWSReady(ctx, wsTimeout) {
+		return nil, &MuseGenerationError{Msg: "muse.ai WebSocket 未就绪，无法获取待审批列表"}
+	}
+	return s.ListPendingApprovalsOnCurrentPage(ctx, timeout)
+}
+
+func (s *WorkerSession) DecideApprovals(ctx context.Context, cookies map[string]string, approvalID, decision string, expectedMessageRevision *int, decideAll bool, expires map[string]int64, timeout time.Duration, accountID string) (map[string]any, error) {
+	dec := strings.TrimSpace(decision)
+	if dec == "" {
+		dec = "allow_once"
+	}
+	if !ValidApprovalDecisions[dec] {
+		return nil, &ValidationError{Msg: fmt.Sprintf("不支持的 decision: %s", dec)}
+	}
+	aid := strings.TrimSpace(approvalID)
+	if !decideAll && aid == "" {
+		return nil, &ValidationError{Msg: "必须提供 approval_id 或设置 all=true"}
+	}
+	timeout = normalizeRPCTimeout(timeout)
+	if _, err := s.EnsurePage(ctx, cookies, expires, accountID); err != nil {
+		return nil, err
+	}
+	wsTimeout := 15 * time.Second
+	if timeout < wsTimeout {
+		wsTimeout = timeout
+	}
+	if !s.WaitWSReady(ctx, wsTimeout) {
+		return nil, &MuseGenerationError{Msg: "muse.ai WebSocket 未就绪，无法执行审批操作"}
+	}
+
+	if decideAll {
+		pending, err := s.ListPendingApprovalsOnCurrentPage(ctx, wsTimeout)
+		if err != nil {
+			return nil, err
+		}
+		decided := make([]map[string]any, 0)
+		errs := make([]map[string]any, 0)
+		for _, item := range pending {
+			itemID := strVal(item["approval_id"])
+			if itemID == "" {
+				continue
+			}
+			var revPtr *int
+			if v, ok := anyToInt(item["message_revision"]); ok {
+				revPtr = &v
+			}
+			_, err := s.DecideApprovalOnCurrentPage(ctx, itemID, dec, revPtr, wsTimeout)
+			if err != nil {
+				errs = append(errs, map[string]any{
+					"approval_id":  itemID,
+					"display_name": strVal(item["display_name"]),
+					"error":        err.Error(),
+				})
+				continue
+			}
+			decided = append(decided, map[string]any{
+				"approval_id":      itemID,
+				"display_name":     strVal(item["display_name"]),
+				"rich_explanation": strVal(item["rich_explanation"]),
+				"decision":         dec,
+			})
+		}
+		return map[string]any{
+			"ok":       len(errs) == 0,
+			"decision": dec,
+			"count":    len(decided),
+			"decided":  decided,
+			"errors":   errs,
+		}, nil
+	}
+
+	rev := expectedMessageRevision
+	var matched map[string]any
+	if rev == nil {
+		if pending, err := s.ListPendingApprovalsOnCurrentPage(ctx, minDuration(10*time.Second, timeout)); err == nil {
+			for _, item := range pending {
+				if strVal(item["approval_id"]) == aid {
+					matched = item
+					if v, ok := anyToInt(item["message_revision"]); ok {
+						rev = &v
+					}
+					break
+				}
+			}
+		}
+	}
+	res, err := s.DecideApprovalOnCurrentPage(ctx, aid, dec, rev, timeout)
+	if err != nil {
+		return nil, err
+	}
+	resApp, _ := res["approval"].(map[string]any)
+	dispName := strVal(matched["display_name"])
+	if dispName == "" {
+		dispName = strVal(resApp["display_name"])
+	}
+	richExp := strVal(matched["rich_explanation"])
+	if richExp == "" {
+		richExp = strVal(resApp["rich_explanation"])
+	}
+	return map[string]any{
+		"ok":       true,
+		"decision": dec,
+		"count":    1,
+		"decided": []map[string]any{{
+			"approval_id":      aid,
+			"display_name":     dispName,
+			"rich_explanation": richExp,
+			"decision":         dec,
+		}},
+		"errors":   []map[string]any{},
+		"approval": res["approval"],
+	}, nil
+}
+
+func (s *WorkerSession) RenameThreadOnCurrentPage(ctx context.Context, threadID, title string, timeout time.Duration) (map[string]any, error) {
+	tid := strings.TrimSpace(threadID)
+	newTitle := strings.TrimSpace(title)
+	if tid == "" || tid == "new" {
+		return nil, &ValidationError{Msg: "thread_id 不能为空"}
+	}
+	if newTitle == "" {
+		return nil, &ValidationError{Msg: "title 不能为空"}
+	}
+	if s.Page == nil {
+		return nil, &MuseGenerationError{Msg: "页面未就绪"}
+	}
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	tidJSON, _ := json.Marshal(tid)
+	titleJSON, _ := json.Marshal(newTitle)
+
+	js := fmt.Sprintf(`(async function(){
+		var tid = %s;
+		var newTitle = %s;
+		%s
+		if (!rpc) {
+			return JSON.stringify({ok: false, error: 'HatchRpc context not found in page'});
+		}
+		try {
+			if (!rpc.isReady && typeof rpc.ensureLiveConnection === 'function') {
+				await rpc.ensureLiveConnection();
+			}
+			var res = await rpc.sendRequest('session.rename', {session_id: tid, title: newTitle});
+			if (!res || res.updated !== true) {
+				return JSON.stringify({ok: false, error: 'session.rename did not confirm updated=true', raw: res || null});
+			}
+			return JSON.stringify({ok: true, thread_id: tid, title: res.title || newTitle, updated: true});
+		} catch (e) {
+			return JSON.stringify({ok: false, error: (e && e.message) ? String(e.message) : String(e)});
+		}
+	})()`, string(tidJSON), string(titleJSON), findHatchRPCJS)
+
+	raw, err := s.Page.JS(ctx, js, true, timeout)
+	if err != nil {
+		return nil, &MuseGenerationError{Msg: fmt.Sprintf("重命名会话失败: %v", err)}
+	}
+	data := parseRPCResponse(raw)
+	if ok, _ := data["ok"].(bool); !ok {
+		msg := strVal(data["error"])
+		if msg == "" {
+			msg = "重命名会话失败"
+		}
+		return nil, &MuseGenerationError{Msg: msg}
+	}
+	resTitle := strVal(data["title"])
+	if resTitle == "" {
+		resTitle = newTitle
+	}
+	updated := true
+	if u, ok := data["updated"].(bool); ok {
+		updated = u
+	}
+	return map[string]any{
+		"ok":        true,
+		"thread_id": tid,
+		"title":     resTitle,
+		"updated":   updated,
+	}, nil
+}
+
+func (s *WorkerSession) RenameThread(ctx context.Context, cookies map[string]string, threadID, title string, expires map[string]int64, timeout time.Duration, accountID string) (map[string]any, error) {
+	tid := strings.TrimSpace(threadID)
+	newTitle := strings.TrimSpace(title)
+	if tid == "" || tid == "new" {
+		return nil, &ValidationError{Msg: "thread_id 不能为空"}
+	}
+	if newTitle == "" {
+		return nil, &ValidationError{Msg: "title 不能为空"}
+	}
+	timeout = normalizeRPCTimeout(timeout)
+	if _, err := s.EnsurePage(ctx, cookies, expires, accountID); err != nil {
+		return nil, err
+	}
+	if !s.WaitWSReady(ctx, minDuration(15*time.Second, timeout)) {
+		return nil, &MuseGenerationError{Msg: "muse.ai WebSocket 未就绪，无法重命名会话"}
+	}
+	return s.RenameThreadOnCurrentPage(ctx, tid, newTitle, timeout)
+}
+
+func anyToInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		return int(x), true
+	default:
+		return 0, false
+	}
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}

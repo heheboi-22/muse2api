@@ -1,0 +1,22 @@
+services:
+  muse2api-go:
+    container_name: muse2api-go
+    build:
+      context: ..
+      dockerfile: golang/Dockerfile
+    restart: unless-stopped
+    init: true
+    shm_size: "2gb"
+    ports:
+      - "127.0.0.1:18610:18610"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      - MUSE2API_HOME=/app
+      - MUSE2API_HOST=0.0.0.0
+      - MUSE2API_PORT=18610
+      - MUSE2API_CHROMIUM=/usr/bin/chromium
+      - MUSE2API_CDP_PORT=19210
+    volumes:
+      - ../data:/app/data
