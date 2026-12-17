@@ -353,32 +353,37 @@ func indexRunesFrom(haystack, needle []rune, start int) int {
 	return -1
 }
 
-func (s *WorkerSession) pollChatFull(ctx context.Context) (int, int, string, bool) {
+func (s *WorkerSession) pollChatFull(ctx context.Context) (int, int, string, bool, bool) {
 	if s.Page == nil {
-		return 0, 0, "", false
+		return 0, 0, "", false, true
 	}
 	v, err := s.Page.JS(ctx, pollChatJS, false, 10*time.Second)
 	if err != nil {
-		return 0, 0, "", false
+		return 0, 0, "", false, true
 	}
 	raw, _ := v.(string)
 	if raw == "" {
-		return 0, 0, "", false
+		return 0, 0, "", false, true
 	}
 	var d struct {
-		Cnt   int    `json:"cnt"`
-		Total int    `json:"total"`
-		Txt   string `json:"txt"`
-		Stop  bool   `json:"stop"`
+		Cnt       int    `json:"cnt"`
+		Total     int    `json:"total"`
+		Txt       string `json:"txt"`
+		Stop      bool   `json:"stop"`
+		AfterUser *bool  `json:"after_user"`
 	}
 	if json.Unmarshal([]byte(raw), &d) != nil {
-		return 0, 0, "", false
+		return 0, 0, "", false, true
 	}
-	return d.Cnt, d.Total, strings.TrimSpace(d.Txt), d.Stop
+	afterUser := true
+	if d.AfterUser != nil {
+		afterUser = *d.AfterUser
+	}
+	return d.Cnt, d.Total, strings.TrimSpace(d.Txt), d.Stop, afterUser
 }
 
 func (s *WorkerSession) pollChat(ctx context.Context) (int, string, bool) {
-	cnt, _, txt, stop := s.pollChatFull(ctx)
+	cnt, _, txt, stop, _ := s.pollChatFull(ctx)
 	return cnt, txt, stop
 }
 
@@ -426,6 +431,11 @@ func (s *WorkerSession) collectChatImagesState(ctx context.Context, baseBubbleCo
 		}
 		if _, skip := exclude[src]; skip {
 			continue
+		}
+		if tid := strings.TrimSpace(it.AttTID); tid != "" {
+			if _, skip := exclude["tid:"+tid]; skip {
+				continue
+			}
 		}
 		if _, dup := seen[src]; dup {
 			continue
@@ -740,12 +750,15 @@ func isSameOrReflowedBubble(base, cur string) bool {
 }
 
 func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeout time.Duration, approvalSink func([]map[string]any), onChunk func(string) error) error {
-	baseAgent, baseTotal, baseText, _ := s.pollChatFull(ctx)
-	baseImgs, _ := s.collectChatImagesState(ctx, 0, nil)
-	baseImgSrcs := make(map[string]struct{}, len(baseImgs))
+	baseAgent, baseTotal, baseText, _, _ := s.pollChatFull(ctx)
+	baseImgs, _ := s.collectChatImagesState(ctx, -1, nil)
+	baseImgSrcs := make(map[string]struct{}, len(baseImgs)*2)
 	for _, it := range baseImgs {
 		if it.Src != "" {
 			baseImgSrcs[it.Src] = struct{}{}
+		}
+		if tid := strings.TrimSpace(it.AttTID); tid != "" {
+			baseImgSrcs["tid:"+tid] = struct{}{}
 		}
 	}
 	baseApprovalIDs := make(map[string]struct{})
@@ -839,7 +852,7 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 			return nil
 		}
 		sleepCtx(ctx, 60*time.Millisecond)
-		cnt, total, cur, hasStop := s.pollChatFull(ctx)
+		cnt, total, cur, hasStop, afterUser := s.pollChatFull(ctx)
 		lastSeenCnt, lastSeenTotal, lastSeenCur, lastSeenStop = cnt, total, cur, hasStop
 		if hasStop {
 			ext := time.Now().Add(15 * time.Second)
@@ -851,7 +864,7 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 			}
 		}
 		elapsed := time.Since(tSent)
-		isOldBubble := cur == ""
+		isOldBubble := cur == "" || !afterUser
 		if !isOldBubble && ((baseAgent > 0 && cnt <= baseAgent) || (baseTotal > 0 && total <= baseTotal)) {
 			if isSameOrReflowedBubble(baseText, cur) {
 				isOldBubble = true

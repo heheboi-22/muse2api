@@ -315,3 +315,94 @@ func TestChatStreamTurnContinuedThreadNoConcat(t *testing.T) {
 		t.Fatalf("continued thread concat bug:\ngot:  %q\nwant: %q\nchunks=%v", got, want, chunks)
 	}
 }
+
+func TestChatStreamTurnIgnoresOldBubbleBeforeLastUserAndRotatedImageTID(t *testing.T) {
+	polls := []string{
+		`{"cnt":2,"total":2,"txt":"Ini promptnya, tinggal copy:\n\n~~~text\nisi panjang","stop":false,"after_user":true}`,
+		// After user sends a new prompt, old bubble reflows while still before last user bubble (after_user=false)
+		`{"cnt":2,"total":2,"txt":"Ini promptnya, tinggal copy:\n\ntext","stop":true,"after_user":false}`,
+		// New assistant bubble finally mounts after last user bubble (after_user=true)
+		`{"cnt":2,"total":2,"txt":"Siap, framework itu kupakai buat audisi ulang edisi Natal.","stop":true,"after_user":true}`,
+		`{"cnt":2,"total":2,"txt":"Siap, framework itu kupakai buat audisi ulang edisi Natal.","stop":false,"after_user":true}`,
+	}
+	var pollCount atomic.Int32
+	var imgCallCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int64          `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				return
+			}
+			expr, _ := req.Params["expression"].(string)
+			var val any = true
+			switch {
+			case strings.Contains(expr, "nonEmpty"):
+				idx := int(pollCount.Add(1)) - 1
+				if idx >= len(polls) {
+					idx = len(polls) - 1
+				}
+				val = polls[idx]
+			case strings.Contains(expr, "baseBubbleCount"):
+				n := imgCallCount.Add(1)
+				if n == 1 {
+					// Initial snapshot (-1) sees old attachment with old signed src
+					val = `{"items":[{"src":"blob:https://muse.ai/old-1","alt":"old","w":512,"h":512,"att_tid":"hatch-chat-attachment-presentation-old1"}],"pending":false}`
+				} else {
+					// Post-turn poll sees same attachment tid with rotated blob src
+					val = `{"items":[{"src":"blob:https://muse.ai/rotated-2","alt":"old","w":512,"h":512,"att_tid":"hatch-chat-attachment-presentation-old1"}],"pending":false}`
+				}
+			case strings.Contains(expr, "getBoundingClientRect"):
+				val = `{"x":100,"y":200}`
+			case strings.Contains(expr, "HTMLTextAreaElement"):
+				val = 5
+			case strings.Contains(expr, "no-button"):
+				val = "clicked"
+			}
+			resp := map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"result": map[string]any{"value": val}},
+			}
+			b, _ := json.Marshal(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, b)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := cdp.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	t.Setenv("MUSE2API_DATA_DIR", t.TempDir())
+	eng := New(config.Load())
+	sess := eng.NewSession(nil, false)
+	sess.Page = client
+
+	var chunks []string
+	err = sess.chatStreamTurn(context.Background(), "audisi ulang", 10*time.Second, nil, func(c string) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("chatStreamTurn: %v", err)
+	}
+	got := strings.Join(chunks, "")
+	want := "Siap, framework itu kupakai buat audisi ulang edisi Natal."
+	if got != want {
+		t.Fatalf("expected clean new reply without old bubble splice or rotated image:\ngot:  %q\nwant: %q\nchunks=%v", got, want, chunks)
+	}
+}

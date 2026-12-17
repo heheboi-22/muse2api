@@ -20,7 +20,7 @@ const (
 	deliveryQueueSize  = 64
 	sessionsPollLimit  = 25
 	historyPollLimit   = 5
-	suppressTextTTL    = 90 * time.Second
+	suppressTextTTL     = 10 * time.Minute
 	suppressApprovalTTL = 10 * time.Minute
 )
 
