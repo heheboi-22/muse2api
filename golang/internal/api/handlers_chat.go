@@ -60,6 +60,17 @@ func toolCallDeltas(calls []map[string]any) [][]map[string]any {
 	return [][]map[string]any{head, body}
 }
 
+func shouldSkipMessageWebhook(r *http.Request, req *ChatRequest) bool {
+	if req != nil && req.SkipWebhook {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Skip-Message-Webhook")))
+	return v == "true" || v == "1" || v == "yes"
+}
+
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var req ChatRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -67,6 +78,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.ApplyDefaults()
+	skipMsgWebhook := shouldSkipMessageWebhook(r, &req)
 
 	prompt := BuildChatPrompt(req.Messages)
 	if prompt == "" && req.Prompt != nil {
@@ -225,7 +237,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				s.Webhooks.MarkAPITurnEnd(markedAcc, markedThread, "")
 			}
 			if finalTID != "" {
-				s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, rawOut.String())
+				if skipMsgWebhook {
+					s.Webhooks.MarkAPITurnEndSkip(finalAcc, finalTID, rawOut.String())
+				} else {
+					s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, rawOut.String())
+				}
 			}
 		}
 
@@ -346,7 +362,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.Webhooks.MarkAPITurnEnd(markedAcc, markedThread, "")
 		}
 		if finalTID != "" {
-			s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, out.String())
+			if skipMsgWebhook {
+				s.Webhooks.MarkAPITurnEndSkip(finalAcc, finalTID, out.String())
+			} else {
+				s.Webhooks.MarkAPITurnEnd(finalAcc, finalTID, out.String())
+			}
 		}
 		for _, app := range pendingApprovals {
 			if aid, _ := app["approval_id"].(string); aid != "" {

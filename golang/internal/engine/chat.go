@@ -353,27 +353,33 @@ func indexRunesFrom(haystack, needle []rune, start int) int {
 	return -1
 }
 
-func (s *WorkerSession) pollChat(ctx context.Context) (int, string, bool) {
+func (s *WorkerSession) pollChatFull(ctx context.Context) (int, int, string, bool) {
 	if s.Page == nil {
-		return 0, "", false
+		return 0, 0, "", false
 	}
 	v, err := s.Page.JS(ctx, pollChatJS, false, 10*time.Second)
 	if err != nil {
-		return 0, "", false
+		return 0, 0, "", false
 	}
 	raw, _ := v.(string)
 	if raw == "" {
-		return 0, "", false
+		return 0, 0, "", false
 	}
 	var d struct {
-		Cnt  int    `json:"cnt"`
-		Txt  string `json:"txt"`
-		Stop bool   `json:"stop"`
+		Cnt   int    `json:"cnt"`
+		Total int    `json:"total"`
+		Txt   string `json:"txt"`
+		Stop  bool   `json:"stop"`
 	}
 	if json.Unmarshal([]byte(raw), &d) != nil {
-		return 0, "", false
+		return 0, 0, "", false
 	}
-	return d.Cnt, strings.TrimSpace(d.Txt), d.Stop
+	return d.Cnt, d.Total, strings.TrimSpace(d.Txt), d.Stop
+}
+
+func (s *WorkerSession) pollChat(ctx context.Context) (int, string, bool) {
+	cnt, _, txt, stop := s.pollChatFull(ctx)
+	return cnt, txt, stop
 }
 
 func (s *WorkerSession) agentCount(ctx context.Context) int {
@@ -705,8 +711,36 @@ func (s *WorkerSession) ChatStream(ctx context.Context, opts ChatStreamOptions, 
 	return s.chatStreamTurn(ctx, opts.Prompt, timeout, opts.ApprovalSink, onChunk)
 }
 
+func normalizeBubbleText(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+}
+
+func isSameOrReflowedBubble(base, cur string) bool {
+	nb := normalizeBubbleText(base)
+	nc := normalizeBubbleText(cur)
+	if nb == "" || nc == "" {
+		return false
+	}
+	if nb == nc {
+		return true
+	}
+	if len(nb) >= 24 && len(nc) >= 24 {
+		pLen := 40
+		if len(nb) < pLen {
+			pLen = len(nb)
+		}
+		if len(nc) < pLen {
+			pLen = len(nc)
+		}
+		if strings.HasPrefix(nc, nb[:pLen]) || strings.HasPrefix(nb, nc[:pLen]) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeout time.Duration, approvalSink func([]map[string]any), onChunk func(string) error) error {
-	baseAgent, baseText, _ := s.pollChat(ctx)
+	baseAgent, baseTotal, baseText, _ := s.pollChatFull(ctx)
 	baseImgs, _ := s.collectChatImagesState(ctx, 0, nil)
 	baseImgSrcs := make(map[string]struct{}, len(baseImgs))
 	for _, it := range baseImgs {
@@ -743,6 +777,9 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 	hasAnyEmitted := false
 	pendingNewBubble := false
 	lastApprovalPoll := tSent
+	lastSeenCnt, lastSeenTotal := baseAgent, baseTotal
+	lastSeenCur := ""
+	lastSeenStop := false
 
 	flushTail := func() error {
 		if rawLast == "" || rawLast == sent {
@@ -802,7 +839,8 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 			return nil
 		}
 		sleepCtx(ctx, 60*time.Millisecond)
-		cnt, cur, hasStop := s.pollChat(ctx)
+		cnt, total, cur, hasStop := s.pollChatFull(ctx)
+		lastSeenCnt, lastSeenTotal, lastSeenCur, lastSeenStop = cnt, total, cur, hasStop
 		if hasStop {
 			ext := time.Now().Add(15 * time.Second)
 			if ext.After(firstTokenDeadline) {
@@ -812,7 +850,22 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 				}
 			}
 		}
-		if cur == "" || (cnt <= baseAgent && cur == baseText) {
+		elapsed := time.Since(tSent)
+		isOldBubble := cur == ""
+		if !isOldBubble && ((baseAgent > 0 && cnt <= baseAgent) || (baseTotal > 0 && total <= baseTotal)) {
+			if isSameOrReflowedBubble(baseText, cur) {
+				isOldBubble = true
+			} else if hasStop && elapsed >= 1500*time.Millisecond {
+				// Virtualized/reused DOM bubble while Muse is actively generating a new reply.
+				isOldBubble = false
+			} else if !hasStop && elapsed >= 5*time.Second {
+				// Virtualized/reused DOM bubble after a fast reply completed.
+				isOldBubble = false
+			} else {
+				isOldBubble = true
+			}
+		}
+		if isOldBubble {
 			now := time.Now()
 			if approvalSink != nil && now.Sub(tSent) >= 2*time.Second && now.Sub(lastApprovalPoll) >= 2500*time.Millisecond {
 				lastApprovalPoll = now
@@ -870,6 +923,7 @@ func (s *WorkerSession) chatStreamTurn(ctx context.Context, prompt string, timeo
 		if imgs, _ := s.collectChatImagesState(ctx, baseAgent, baseImgSrcs); len(imgs) > 0 {
 			return s.emitChatImages(ctx, baseAgent, baseImgSrcs, sent, onChunk)
 		}
+		log.Printf("[chat] first-token timeout base=%d/%d last=%d/%d baseLen=%d curLen=%d hasStop=%v", baseAgent, baseTotal, lastSeenCnt, lastSeenTotal, len(baseText), len(lastSeenCur), lastSeenStop)
 		return &MuseGenerationError{Msg: "等待助手首字响应超时"}
 	}
 

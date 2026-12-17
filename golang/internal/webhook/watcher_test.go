@@ -361,3 +361,21 @@ func TestManagerReconcileLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestSuppressTrackerSkipNext(t *testing.T) {
+	tr := newSuppressTracker()
+	tr.MarkStart("acc1", "t1")
+	tr.MarkEndSkip("acc1", "t1", "DOM formatted text")
+
+	// Even if chat.history display_text differs completely from DOM text, the one-shot skip token suppresses it.
+	if tr.ShouldSuppressMessage("acc1", "t1", "completely different history markdown") {
+		t.Fatalf("expected text check alone to miss")
+	}
+	if !tr.ConsumeSkipNext("acc1", "t1") {
+		t.Fatalf("expected first ConsumeSkipNext to return true")
+	}
+	// A subsequent proactive message on the same thread must NOT be suppressed.
+	if tr.ConsumeSkipNext("acc1", "t1") {
+		t.Fatalf("expected second ConsumeSkipNext to return false")
+	}
+}

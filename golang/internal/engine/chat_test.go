@@ -232,3 +232,86 @@ func TestMaterializeChatImageBase64Whitespace(t *testing.T) {
 		t.Fatalf("expected saved /v1/media/*.png URL for whitespace-wrapped base64, got %q", urlPath)
 	}
 }
+
+func TestChatStreamTurnContinuedThreadNoConcat(t *testing.T) {
+	polls := []string{
+		`{"cnt":1,"total":1,"txt":"Balasan lama sebelumnya.","stop":false}`,
+		`{"cnt":1,"total":1,"txt":"Balasan lama sebelumnya. (hydrated)","stop":false}`,
+		`{"cnt":1,"total":1,"txt":"Balasan lama sebelumnya. (hydrated)","stop":true}`,
+		`{"cnt":2,"total":2,"txt":"Balasan baru","stop":true}`,
+		`{"cnt":2,"total":2,"txt":"Balasan baru yang bersih!","stop":true}`,
+		`{"cnt":2,"total":2,"txt":"Balasan baru yang bersih!","stop":false}`,
+	}
+	var pollCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int64          `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if json.Unmarshal(data, &req) != nil {
+				return
+			}
+			expr, _ := req.Params["expression"].(string)
+			var val any = true
+			switch {
+			case strings.Contains(expr, "nonEmpty"):
+				idx := int(pollCount.Add(1)) - 1
+				if idx >= len(polls) {
+					idx = len(polls) - 1
+				}
+				val = polls[idx]
+			case strings.Contains(expr, "baseBubbleCount"):
+				val = `{"items":[],"pending":false}`
+			case strings.Contains(expr, "getBoundingClientRect"):
+				val = `{"x":100,"y":200}`
+			case strings.Contains(expr, "HTMLTextAreaElement"):
+				val = 5
+			case strings.Contains(expr, "no-button"):
+				val = "clicked"
+			}
+			resp := map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"result": map[string]any{"value": val}},
+			}
+			b, _ := json.Marshal(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, b)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := cdp.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	t.Setenv("MUSE2API_DATA_DIR", t.TempDir())
+	eng := New(config.Load())
+	sess := eng.NewSession(nil, false)
+	sess.Page = client
+
+	var chunks []string
+	err = sess.chatStreamTurn(context.Background(), "lanjutkan", 10*time.Second, nil, func(c string) error {
+		chunks = append(chunks, c)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("chatStreamTurn: %v", err)
+	}
+	got := strings.Join(chunks, "")
+	want := "Balasan baru yang bersih!"
+	if got != want {
+		t.Fatalf("continued thread concat bug:\ngot:  %q\nwant: %q\nchunks=%v", got, want, chunks)
+	}
+}

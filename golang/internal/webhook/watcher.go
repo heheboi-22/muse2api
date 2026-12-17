@@ -173,6 +173,7 @@ type suppressTracker struct {
 	mu           sync.Mutex
 	activeTurns  map[string]int              // "accountID|threadID" -> in-flight count
 	recentTexts  map[string][]suppressedText // "accountID|threadID" -> recently emitted API replies
+	skipNext     map[string][]time.Time      // "accountID|threadID" -> one-shot message.created skip tokens
 	seenApproval map[string]time.Time        // "accountID|approvalID" -> expiry
 }
 
@@ -180,6 +181,7 @@ func newSuppressTracker() *suppressTracker {
 	return &suppressTracker{
 		activeTurns:  make(map[string]int),
 		recentTexts:  make(map[string][]suppressedText),
+		skipNext:     make(map[string][]time.Time),
 		seenApproval: make(map[string]time.Time),
 	}
 }
@@ -208,6 +210,14 @@ func (t *suppressTracker) MarkStart(accountID, threadID string) {
 }
 
 func (t *suppressTracker) MarkEnd(accountID, threadID, text string) {
+	t.markEnd(accountID, threadID, text, false)
+}
+
+func (t *suppressTracker) MarkEndSkip(accountID, threadID, text string) {
+	t.markEnd(accountID, threadID, text, true)
+}
+
+func (t *suppressTracker) markEnd(accountID, threadID, text string, addSkipToken bool) {
 	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(threadID) == "" {
 		return
 	}
@@ -232,7 +242,50 @@ func (t *suppressTracker) MarkEnd(accountID, threadID, text string) {
 		}
 		t.recentTexts[k] = kept
 	}
+	if addSkipToken {
+		tokens := pruneSkipTokens(t.skipNext[k], now)
+		tokens = append(tokens, now.Add(suppressTextTTL))
+		if len(tokens) > 10 {
+			tokens = tokens[len(tokens)-10:]
+		}
+		t.skipNext[k] = tokens
+	}
 	t.mu.Unlock()
+}
+
+func (t *suppressTracker) ConsumeSkipNext(accountID, threadID string) bool {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(threadID) == "" {
+		return false
+	}
+	k := threadKey(accountID, threadID)
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tokens := pruneSkipTokens(t.skipNext[k], now)
+	if len(tokens) == 0 {
+		delete(t.skipNext, k)
+		return false
+	}
+	tokens = tokens[1:]
+	if len(tokens) == 0 {
+		delete(t.skipNext, k)
+	} else {
+		t.skipNext[k] = tokens
+	}
+	return true
+}
+
+func pruneSkipTokens(in []time.Time, now time.Time) []time.Time {
+	if len(in) == 0 {
+		return nil
+	}
+	out := in[:0]
+	for _, exp := range in {
+		if now.Before(exp) {
+			out = append(out, exp)
+		}
+	}
+	return out
 }
 
 func (t *suppressTracker) IsActive(accountID, threadID string) bool {
@@ -493,6 +546,13 @@ func (m *Manager) MarkAPITurnStart(accountID, threadID string) {
 // MarkAPITurnEnd records the completed API turn's emitted text so the watcher won't duplicate it.
 func (m *Manager) MarkAPITurnEnd(accountID, threadID, assistantText string) {
 	m.suppress.MarkEnd(accountID, threadID, assistantText)
+}
+
+// MarkAPITurnEndSkip records the completed API turn's emitted text and adds a one-shot
+// skip token so the next message.created event on (accountID, threadID) is suppressed
+// even if DOM formatting differs from chat.history.
+func (m *Manager) MarkAPITurnEndSkip(accountID, threadID, assistantText string) {
+	m.suppress.MarkEndSkip(accountID, threadID, assistantText)
 }
 
 // MarkApprovalSeen suppresses duplicate webhook delivery for an approval already returned inline via API.
@@ -820,8 +880,14 @@ func (w *accountWatcher) pollMessages(ctx context.Context) error {
 				continue
 			}
 			w.seenMessages.Add(ev.MessageID)
-			if w.suppress != nil && w.suppress.ShouldSuppressMessage(w.accountID, s.SessionID, ev.DisplayText) {
-				continue
+			if w.suppress != nil {
+				if w.suppress.ShouldSuppressMessage(w.accountID, s.SessionID, ev.DisplayText) {
+					w.suppress.ConsumeSkipNext(w.accountID, s.SessionID)
+					continue
+				}
+				if w.suppress.ConsumeSkipNext(w.accountID, s.SessionID) {
+					continue
+				}
 			}
 			tid := ev.ChatID
 			if tid == "" {

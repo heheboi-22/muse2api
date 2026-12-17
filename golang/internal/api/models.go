@@ -295,6 +295,7 @@ type ChatRequest struct {
 	ThreadID       *string       `json:"thread_id,omitempty"`
 	AccountID      *string       `json:"account_id,omitempty"`
 	ThreadTitle    *string       `json:"thread_title,omitempty"`
+	SkipWebhook    bool          `json:"skip_webhook,omitempty"`
 	Tools          []any         `json:"tools,omitempty"`
 	ToolChoice     any           `json:"tool_choice,omitempty"`
 	ResponseFormat any           `json:"response_format,omitempty"`
