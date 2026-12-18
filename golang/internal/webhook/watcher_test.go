@@ -379,3 +379,84 @@ func TestSuppressTrackerSkipNext(t *testing.T) {
 		t.Fatalf("expected second ConsumeSkipNext to return false")
 	}
 }
+
+func TestWatcherResolvesHatchWidgets(t *testing.T) {
+	nowMs := time.Now().UnixMilli()
+	var gotMu sync.Mutex
+	var got Payload
+	gotCh := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p Payload
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			gotMu.Lock()
+			got = p
+			gotMu.Unlock()
+			select {
+			case gotCh <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fp := &fakePoller{
+		sessions: []engine.SessionSummary{
+			{SessionID: "t1", Title: "Test", Status: "completed", UpdatedAtMs: nowMs + 10_000},
+		},
+		history: map[string][]engine.ChatHistoryEvent{
+			"t1": {
+				{
+					EventName:            "message.assistant",
+					MessageID:            "m-widget-1",
+					DisplayText:          "Kuterapkan?\n\n[[hatch_widget:widget-abc]]",
+					DisplayTextReady:     true,
+					DisplayTextUpdatedMs: nowMs + 10_000,
+					ChatID:               "t1",
+					Widgets: []engine.ChatWidget{
+						{
+							WidgetID:     "widget-abc",
+							Kind:         "option",
+							Options:      []string{"Ya, terapkan", "Jangan ubah"},
+							FallbackText: "- Ya, terapkan\n- Jangan ubah",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cfg := Config{Enabled: true, URL: srv.URL, Events: []string{EventMessageCreated}, PollIntervalSec: 3}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	disp := NewDispatcher()
+	w := newAccountWatcher(ctx, "acc1", "label1", cfg, fp, disp, nil)
+	w.baselineStartMs = nowMs
+	w.sessionUpdatedAt["t1"] = nowMs - 1000
+	w.wg.Add(1)
+	go w.deliverLoop()
+	defer func() {
+		cancel()
+		w.wg.Wait()
+	}()
+
+	if err := w.pollMessages(ctx); err != nil {
+		t.Fatalf("pollMessages: %v", err)
+	}
+	select {
+	case <-gotCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook delivery")
+	}
+
+	gotMu.Lock()
+	defer gotMu.Unlock()
+	if got.Content != "Kuterapkan?\n\n- Ya, terapkan\n- Jangan ubah" {
+		t.Fatalf("unexpected resolved content: %q", got.Content)
+	}
+	if len(got.Widgets) != 1 || len(got.Widgets[0].Options) != 2 || got.Widgets[0].Options[0] != "Ya, terapkan" {
+		t.Fatalf("unexpected widgets payload: %+v", got.Widgets)
+	}
+}

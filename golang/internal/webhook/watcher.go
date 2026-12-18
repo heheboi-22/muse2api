@@ -880,8 +880,10 @@ func (w *accountWatcher) pollMessages(ctx context.Context) error {
 				continue
 			}
 			w.seenMessages.Add(ev.MessageID)
+			resolvedContent := engine.ResolveHatchWidgets(ev.DisplayText, ev.Widgets)
 			if w.suppress != nil {
-				if w.suppress.ShouldSuppressMessage(w.accountID, s.SessionID, ev.DisplayText) {
+				if w.suppress.ShouldSuppressMessage(w.accountID, s.SessionID, ev.DisplayText) ||
+					(resolvedContent != ev.DisplayText && w.suppress.ShouldSuppressMessage(w.accountID, s.SessionID, resolvedContent)) {
 					w.suppress.ConsumeSkipNext(w.accountID, s.SessionID)
 					continue
 				}
@@ -901,7 +903,8 @@ func (w *accountWatcher) pollMessages(ctx context.Context) error {
 				ThreadTitle:  s.Title,
 				MessageID:    ev.MessageID,
 				Role:         "assistant",
-				Content:      ev.DisplayText,
+				Content:      resolvedContent,
+				Widgets:      ev.Widgets,
 				Timestamp:    time.Now().Unix(),
 			})
 		}

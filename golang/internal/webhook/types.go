@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"muse2api/internal/engine"
 )
 
 const (
@@ -173,16 +175,17 @@ func clampPollInterval(sec int) int {
 
 // Payload is the JSON body delivered to outbound webhook receivers (e.g. WA-Bot).
 type Payload struct {
-	Event        string         `json:"event"`
-	AccountID    string         `json:"account_id"`
-	AccountLabel string         `json:"account_label"`
-	ThreadID     string         `json:"thread_id,omitempty"`
-	ThreadTitle  string         `json:"thread_title,omitempty"`
-	MessageID    string         `json:"message_id,omitempty"`
-	Role         string         `json:"role,omitempty"`
-	Content      string         `json:"content,omitempty"`
-	Approval     map[string]any `json:"approval,omitempty"`
-	Timestamp    int64          `json:"timestamp"`
+	Event        string              `json:"event"`
+	AccountID    string              `json:"account_id"`
+	AccountLabel string              `json:"account_label"`
+	ThreadID     string              `json:"thread_id,omitempty"`
+	ThreadTitle  string              `json:"thread_title,omitempty"`
+	MessageID    string              `json:"message_id,omitempty"`
+	Role         string              `json:"role,omitempty"`
+	Content      string              `json:"content,omitempty"`
+	Widgets      []engine.ChatWidget `json:"widgets,omitempty"`
+	Approval     map[string]any      `json:"approval,omitempty"`
+	Timestamp    int64               `json:"timestamp"`
 }
 
 // WatcherStatus reports runtime health for one account's webhook watcher.

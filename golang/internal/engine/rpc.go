@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -458,15 +459,76 @@ type SessionSummary struct {
 	Archived    bool   `json:"archived"`
 }
 
+// ChatWidget represents an interactive Hatch widget attached to a Muse.ai chat message
+// (referenced inside display_text via [[hatch_widget:<widget_id>]]).
+type ChatWidget struct {
+	WidgetID     string   `json:"widget_id"`
+	Kind         string   `json:"kind"`
+	Options      []string `json:"options,omitempty"`
+	ButtonStyle  string   `json:"button_style,omitempty"`
+	DisplayText  string   `json:"display_text,omitempty"`
+	FallbackText string   `json:"fallback_text,omitempty"`
+}
+
 // ChatHistoryEvent represents a message entry returned by HatchRpc chat.history.
 type ChatHistoryEvent struct {
-	EventName            string `json:"event_name"`
-	MessageID            string `json:"message_id"`
-	DisplayText          string `json:"display_text"`
-	DisplayTextReady     bool   `json:"display_text_ready"`
-	DisplayTextUpdatedMs int64  `json:"display_text_updated_at_ms"`
-	ChatID               string `json:"chat_id"`
-	OriginatingChannel   string `json:"originating_channel"`
+	EventName            string       `json:"event_name"`
+	MessageID            string       `json:"message_id"`
+	DisplayText          string       `json:"display_text"`
+	DisplayTextReady     bool         `json:"display_text_ready"`
+	DisplayTextUpdatedMs int64        `json:"display_text_updated_at_ms"`
+	ChatID               string       `json:"chat_id"`
+	OriginatingChannel   string       `json:"originating_channel"`
+	Widgets              []ChatWidget `json:"widgets,omitempty"`
+}
+
+var (
+	hatchWidgetTokenRe  = regexp.MustCompile(`\[\[hatch_widget:([^\]\s]+)\]\]`)
+	multiBlankLineRe    = regexp.MustCompile(`\n{3,}`)
+)
+
+// ResolveHatchWidgets replaces [[hatch_widget:<id>]] tokens in text using the matching
+// widget's fallback_text (or formatted options / display_text) and strips any unresolved
+// tokens so raw internal widget markers never leak to downstream consumers.
+func ResolveHatchWidgets(text string, widgets []ChatWidget) string {
+	if !strings.Contains(text, "[[hatch_widget:") {
+		return text
+	}
+	byID := make(map[string]ChatWidget, len(widgets))
+	for _, w := range widgets {
+		id := strings.TrimSpace(w.WidgetID)
+		if id != "" {
+			byID[id] = w
+		}
+	}
+	resolved := hatchWidgetTokenRe.ReplaceAllStringFunc(text, func(match string) string {
+		sub := hatchWidgetTokenRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return ""
+		}
+		w, ok := byID[strings.TrimSpace(sub[1])]
+		if !ok {
+			return ""
+		}
+		if fb := strings.TrimSpace(w.FallbackText); fb != "" {
+			return fb
+		}
+		if len(w.Options) > 0 {
+			lines := make([]string, 0, len(w.Options))
+			for _, opt := range w.Options {
+				opt = strings.TrimSpace(opt)
+				if opt != "" {
+					lines = append(lines, "- "+opt)
+				}
+			}
+			if len(lines) > 0 {
+				return strings.Join(lines, "\n")
+			}
+		}
+		return strings.TrimSpace(w.DisplayText)
+	})
+	resolved = multiBlankLineRe.ReplaceAllString(resolved, "\n\n")
+	return strings.TrimSpace(resolved)
 }
 
 // ListSessionsOnCurrentPage queries HatchRpc sessions.list on the already-open page.
@@ -565,6 +627,26 @@ func (s *WorkerSession) GetChatHistoryOnCurrentPage(ctx context.Context, session
 			var raw = (res && Array.isArray(res.chat_events)) ? res.chat_events : [];
 			var out = raw.map(function(ev){
 				var cc = (ev && ev.chat_context && typeof ev.chat_context === 'object') ? ev.chat_context : {};
+				var rawWidgets = (ev && ev.payload && Array.isArray(ev.payload.widgets))
+					? ev.payload.widgets
+					: ((ev && Array.isArray(ev.widgets)) ? ev.widgets : []);
+				var widgets = rawWidgets.map(function(w){
+					var wd = (w && w.data && typeof w.data === 'object') ? w.data : {};
+					var rawOpts = Array.isArray(wd.options) ? wd.options : [];
+					var opts = rawOpts.map(function(o){
+						if (typeof o === 'string') return o;
+						if (o && typeof o === 'object') return String(o.label || o.text || o.title || o.value || '');
+						return '';
+					}).filter(Boolean);
+					return {
+						widget_id: String((w && w.widget_id) || ''),
+						kind: String((w && w.kind) || ''),
+						options: opts,
+						button_style: String(wd.button_style || ''),
+						display_text: String((w && w.display_text) || ''),
+						fallback_text: String((w && w.fallback_text) || '')
+					};
+				}).filter(function(w){ return w.widget_id || w.options.length > 0 || w.fallback_text || w.display_text; });
 				return {
 					event_name: String((ev && ev.event_name) || ''),
 					message_id: String((ev && ev.message_id) || ''),
@@ -572,7 +654,8 @@ func (s *WorkerSession) GetChatHistoryOnCurrentPage(ctx context.Context, session
 					display_text_ready: Boolean(ev && ev.display_text_ready),
 					display_text_updated_at_ms: Number((ev && ev.display_text_updated_at_ms) || 0),
 					chat_id: String(cc.chat_id || tid),
-					originating_channel: String(cc.originating_channel || '')
+					originating_channel: String(cc.originating_channel || ''),
+					widgets: widgets
 				};
 			});
 			return JSON.stringify({ok: true, chat_events: out});

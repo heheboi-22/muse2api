@@ -34,6 +34,44 @@ func TestNormalizeApproval(t *testing.T) {
 	}
 }
 
+func TestResolveHatchWidgets(t *testing.T) {
+	widgets := []ChatWidget{
+		{
+			WidgetID:     "widget-699c33fb-d578-4337-83e1-03cfb873796d",
+			Kind:         "option",
+			Options:      []string{"Terapkan perbaikan", "Jangan ubah jadwalnya"},
+			FallbackText: "- Terapkan perbaikan\n- Jangan ubah jadwalnya",
+		},
+		{
+			WidgetID: "widget-opts-only",
+			Kind:     "option",
+			Options:  []string{"Opsi A", "Opsi B"},
+		},
+	}
+
+	got := ResolveHatchWidgets("Kuterapkan?\n\n[[hatch_widget:widget-699c33fb-d578-4337-83e1-03cfb873796d]]", widgets)
+	want := "Kuterapkan?\n\n- Terapkan perbaikan\n- Jangan ubah jadwalnya"
+	if got != want {
+		t.Fatalf("ResolveHatchWidgets mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	gotOpts := ResolveHatchWidgets("Pilih:\n\n[[hatch_widget:widget-opts-only]]", widgets)
+	wantOpts := "Pilih:\n\n- Opsi A\n- Opsi B"
+	if gotOpts != wantOpts {
+		t.Fatalf("ResolveHatchWidgets options fallback mismatch:\ngot:  %q\nwant: %q", gotOpts, wantOpts)
+	}
+
+	gotUnknown := ResolveHatchWidgets("Halo\n\n[[hatch_widget:widget-unknown]]", widgets)
+	if gotUnknown != "Halo" {
+		t.Fatalf("expected unknown widget token stripped, got %q", gotUnknown)
+	}
+
+	plain := "Pesan biasa tanpa widget"
+	if ResolveHatchWidgets(plain, nil) != plain {
+		t.Fatalf("expected plain text unchanged")
+	}
+}
+
 func TestRPCMockCDP(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
